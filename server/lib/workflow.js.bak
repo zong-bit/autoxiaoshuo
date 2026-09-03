@@ -1,0 +1,168 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const TEMPLATE_PATH = path.join(__dirname, "..", "templates", "minimax_h3_9img.json");
+
+const TEMPLATE_REF_NODES = ["154", "155", "156", "227", "9010", "9011", "9012", "9013", "9014"];
+
+let templateCache = null;
+
+export async function loadTemplate() {
+  if (!templateCache) {
+    templateCache = JSON.parse(await fs.readFile(TEMPLATE_PATH, "utf8"));
+  }
+  return structuredClone(templateCache);
+}
+
+export async function buildWorkflow({
+  prompt,
+  durationSeconds,
+  refs,
+  refVideos,
+  jobId,
+  segmentIndex,
+  outputBaseName,
+  useFirstFrame = false,
+}) {
+  const workflow = await loadTemplate();
+  workflow["143"].inputs.value = durationSeconds;
+  workflow["151"].inputs.value = prompt;
+  workflow["214"].inputs.text = `MiniMaxH3/${jobId || "auto"}`;
+  const baseName = outputBaseName || `片段${String(segmentIndex || 1).padStart(2, "0")}`;
+  workflow["215"].inputs.text = `尾帧_${baseName}`;
+  workflow["218"].inputs.text = baseName;
+
+  const firstFrameRef = refs?.find(
+    (ref) => ref.source === "startFrame" || ref.source === "lastFrame",
+  );
+  if (useFirstFrame || firstFrameRef) {
+    const keyframeRef = firstFrameRef || refs?.[0];
+    if (!keyframeRef) throw new Error("首帧模式缺少起始帧");
+    for (let i = 0; i < 9; i += 1) {
+      delete workflow["153"].inputs[`ref_images.ref_image_${i}`];
+    }
+    for (let i = 0; i < 3; i += 1) {
+      delete workflow["153"].inputs[`ref_videos.ref_video_${i}`];
+    }
+    for (const nodeId of TEMPLATE_REF_NODES) {
+      delete workflow[nodeId];
+    }
+    delete workflow["153"];
+
+    workflow["902"] = {
+      inputs: { image: keyframeRef.filename },
+      class_type: "LoadImage",
+      _meta: { title: "本段精确首帧" },
+    };
+
+    const regularRefs = (refs || []).filter(
+      (ref) => ref.source !== "startFrame" && ref.source !== "lastFrame",
+    );
+    const videoRefs = (refVideos || []).slice(0, 3);
+    const hybridNodeId = "960";
+    workflow[hybridNodeId] = {
+      inputs: {
+        prompt: ["151", 0],
+        width: ["133", 0],
+        height: ["133", 1],
+        length: ["150", 1],
+        ref_image_size: "match",
+        clip: ["132", 0],
+        vae: ["131", 0],
+        audio_vae: ["130", 0],
+        first_frame: ["902", 0],
+        also_ref_first_frame: false,
+      },
+      class_type: "MiniMaxH3HybridRefAndKeyframe",
+      _meta: { title: "首帧+参考图混合生成" },
+    };
+
+    regularRefs.slice(0, 9).forEach((ref, index) => {
+      const nodeId =
+        index < TEMPLATE_REF_NODES.length
+          ? TEMPLATE_REF_NODES[index]
+          : String(9000 + index);
+      workflow[nodeId] = {
+        inputs: { image: ref.filename },
+        class_type: "LoadImage",
+        _meta: { title: `参考图 ${index + 1}` },
+      };
+      workflow[hybridNodeId].inputs[`ref_images.ref_image_${index}`] = [nodeId, 0];
+    });
+
+    videoRefs.forEach((video, index) => {
+      const nodeId = String(9300 + index);
+      const videoDuration = Math.max(1, Number(video.durationSeconds || 8));
+      const refSeconds = Math.min(3, videoDuration);
+      const skipSeconds = Math.max(0, videoDuration - refSeconds);
+      workflow[nodeId] = {
+        inputs: {
+          video: video.filename,
+          force_rate: 24,
+          custom_width: 640,
+          custom_height: 0,
+          frame_load_cap: Math.max(5, Math.round(refSeconds * 24)),
+          skip_first_frames: Math.round(skipSeconds * 24),
+          select_every_nth: 1,
+          format: "None",
+        },
+        class_type: "VHS_LoadVideo",
+        _meta: { title: `参考视频 ${index + 1}` },
+      };
+      workflow[hybridNodeId].inputs[`ref_videos.ref_video_${index}`] = [nodeId, 0];
+    });
+
+    workflow["138"].inputs.conditioning = [hybridNodeId, 0];
+    workflow["144"].inputs.latent_image = [hybridNodeId, 1];
+    return workflow;
+  }
+
+  for (let i = 0; i < 9; i += 1) {
+    delete workflow["153"].inputs[`ref_images.ref_image_${i}`];
+  }
+  for (let i = 0; i < 3; i += 1) {
+    delete workflow["153"].inputs[`ref_videos.ref_video_${i}`];
+  }
+  for (const nodeId of TEMPLATE_REF_NODES) {
+    delete workflow[nodeId];
+  }
+
+  (refs || []).slice(0, 9).forEach((ref, index) => {
+    let nodeId;
+    if (index < TEMPLATE_REF_NODES.length) {
+      nodeId = TEMPLATE_REF_NODES[index];
+    } else {
+      nodeId = String(9000 + index);
+    }
+    workflow[nodeId] = {
+      inputs: { image: ref.filename },
+      class_type: "LoadImage",
+      _meta: { title: `参考图 ${index + 1}` },
+    };
+    workflow["153"].inputs[`ref_images.ref_image_${index}`] = [nodeId, 0];
+  });
+  (refVideos || []).slice(0, 3).forEach((video, index) => {
+    const nodeId = String(9300 + index);
+    const videoDuration = Math.max(1, Number(video.durationSeconds || 8));
+    const refSeconds = Math.min(3, videoDuration);
+    const skipSeconds = Math.max(0, videoDuration - refSeconds);
+    workflow[nodeId] = {
+      inputs: {
+        video: video.filename,
+        force_rate: 24,
+        custom_width: 640,
+        custom_height: 0,
+        frame_load_cap: Math.max(5, Math.round(refSeconds * 24)),
+        skip_first_frames: Math.round(skipSeconds * 24),
+        select_every_nth: 1,
+        format: "None",
+      },
+      class_type: "VHS_LoadVideo",
+      _meta: { title: `参考视频 ${index + 1}` },
+    };
+    workflow["153"].inputs[`ref_videos.ref_video_${index}`] = [nodeId, 0];
+  });
+  return workflow;
+}

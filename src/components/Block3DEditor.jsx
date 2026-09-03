@@ -1,0 +1,706 @@
+﻿import { useEffect, useRef, useState } from "react";
+import * as THREE from "three";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
+import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import {
+  PALETTE,
+  buildAnchorGroup,
+  buildMannequin,
+  poseMannequin,
+  percentFromWorld,
+  worldFromPercent,
+  charFloor,
+  anchorFloor,
+  anchorTopHeightAt,
+  buildGroundGroup,
+  addLights,
+  loadBackdropSprite,
+} from "../three/sceneBuilder.js";
+import { NOMINAL_CAM, layoutCamSpec } from "../../shared/layoutProjection.js";
+
+// 把白模 OBJ 全部子网格铺成统一的半透明浅壳，既显形又不挡人偶/家具。
+function rootShellMaterial(root, opacity) {
+  const shellMat = new THREE.MeshLambertMaterial({
+    color: 0xd7dee8,
+    transparent: true,
+    opacity,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  root.traverse((child) => {
+    if (child.isMesh) child.material = shellMat;
+  });
+  return shellMat;
+}
+
+export default function Block3DEditor({
+  characters,
+  anchors = [],
+  sceneImageUrl,
+  showBackdrop = true,
+  objUrl,
+  objPlacement,
+  objOpacity = 0.9,
+  // TRELLIS 贴图白膜（GLB）：优先于 objUrl。产物已在生成时归一化到工作台地板系
+  // （10m 跨度、中心原点、地板 y=0），因此恒等变换直接入场景，不套半透明白壳、保留烘焙贴图。
+  glbUrl,
+  // 人物真实模型（TRELLIS 多视图重建 GLB）：[{name, glbUrl, heightMeters}]，
+  // 按名字匹配布局人物，加载成功后替换胶囊人偶；未匹配/加载失败的人物仍用胶囊。
+  characterModels = [],
+  showAnchors = true,
+  layoutCam = null,
+  selected,
+  onSelect,
+  onMove,
+  onRotate,
+  onAnchorMove,
+  onAnchorRotate,
+}) {
+  const mountRef = useRef(null);
+  const stateRef = useRef(null);
+  const anchorsRef = useRef(anchors);
+  // 锚点方块可见性：真实白膜 OBJ 在场时隐藏程序化方块（锚点数据仍保留，人物高度吸附照常工作）。
+  const anchorsVisibleRef = useRef(true);
+  const objRootRef = useRef(null);
+  const glbRootRef = useRef(null);
+  // 人物真实模型注册表：name -> { url, root }（TRELLIS GLB 场景根节点）。
+  const charModelsRef = useRef(new Map());
+  const charactersRef = useRef(characters);
+  const layoutCamRef = useRef(layoutCam);
+  // 视图模式：scene＝场景机位（拟合相机+底图满幅成像，白膜与底图透视对齐）；edit＝编辑机位（名义斜视）。
+  const [view, setView] = useState(layoutCam ? "scene" : "edit");
+  const viewRef = useRef(view);
+  const [hint, setHint] = useState(
+    layoutCam
+      ? "场景机位＝按底图透视对齐（固定视角，可拖人物/家具微调）· 切「编辑机位」自由旋转"
+      : "拖地面旋转视角 · 拖人物身体移动/拖头部转向 · 拖家具移动 · 按住Shift拖＝旋转朝向",
+  );
+
+  useEffect(() => {
+    layoutCamRef.current = layoutCam;
+  }, [layoutCam]);
+
+  const switchView = (mode) => {
+    if (mode === "scene" && !layoutCamRef.current) return;
+    viewRef.current = mode;
+    setView(mode);
+    stateRef.current?.setViewMode?.(mode);
+    setHint(
+      mode === "scene"
+        ? "场景机位＝按底图透视对齐（固定视角，可拖人物/家具微调）· 切「编辑机位」自由旋转"
+        : "拖地面旋转视角 · 拖人物身体移动/拖头部转向 · 拖家具移动 · 按住Shift拖＝旋转朝向",
+    );
+  };
+
+  useEffect(() => {
+    const mount = mountRef.current;
+    if (!mount) return undefined;
+    const width = mount.clientWidth || 720;
+    const height = mount.clientHeight || 420;
+    // 名义相机画幅 16:9：渲染视口按 contain 嵌入容器（与 2D 场景图 object-fit:contain 同构），
+    // 3D 默认视角的画面裁切＝场景图裁切，横纵两个方向都严格对应。
+    const fitViewport = (mw, mh) => {
+      const scale = Math.min(mw / 16, mh / 9);
+      return { w: Math.max(1, Math.floor(16 * scale)), h: Math.max(1, Math.floor(9 * scale)) };
+    };
+    const applyViewport = (mw, mh) => {
+      const vp = fitViewport(mw, mh);
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      renderer.setSize(vp.w, vp.h);
+      renderer.domElement.style.position = "absolute";
+      renderer.domElement.style.left = `${Math.floor((mw - vp.w) / 2)}px`;
+      renderer.domElement.style.top = `${Math.floor((mh - vp.h) / 2)}px`;
+      camera.aspect = vp.w / vp.h;
+      camera.updateProjectionMatrix();
+      return vp;
+    };
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x14181d);
+    scene.fog = new THREE.Fog(0x14181d, 18, 34);
+
+    const camera = new THREE.PerspectiveCamera(NOMINAL_CAM.fov, NOMINAL_CAM.aspect, 0.1, 100);
+    // 默认相机＝名义相机（与场景底图的假定拍摄机位一致，shared/layoutProjection.js NOMINAL_CAM）：
+    // 斜视角定场机位。3D 白膜从该视角看到的家具/人物位置＝场景图上的视觉位置——
+    // "环境图斜着放，3D 也斜着放"。直接用 NOMINAL_CAM 参数，改一处两边同步，永不漂移。
+    camera.position.set(...NOMINAL_CAM.pos);
+    camera.lookAt(...NOMINAL_CAM.lookAt);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.outputColorSpace = THREE.SRGBColorSpace; // TRELLIS GLB 烘焙贴图需要 sRGB 输出
+    mount.appendChild(renderer.domElement);
+    applyViewport(width, height);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.target.set(...NOMINAL_CAM.lookAt);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.08;
+    controls.maxPolarAngle = Math.PI / 2.15;
+    controls.minDistance = 4;
+    controls.maxDistance = 20;
+
+    addLights(scene);
+    const groundGroup = buildGroundGroup();
+    scene.add(groundGroup);
+    const ground = groundGroup.children[0];
+
+    const objGroup = new THREE.Group();
+    scene.add(objGroup);
+
+    let backdrop = null;
+    if (sceneImageUrl) {
+      loadBackdropSprite(scene, sceneImageUrl, { opacity: 0.3, onReady: (sprite) => {
+        backdrop = sprite;
+        backdrop.visible = showBackdrop;
+        // 记住默认 billboard 摆位，"编辑机位"恢复用；就绪后立即套用当前视图模式
+        // （场景机位要把底图重摆成满幅成像平面）
+        sprite.userData.defaultPos = sprite.position.clone();
+        sprite.userData.defaultScale = sprite.scale.clone();
+        stateRef.current?.setViewMode?.(viewRef.current);
+      } });
+    }
+
+    const mannequins = new Map();
+    const anchorGroups = new Map();
+    const raycaster = new THREE.Raycaster();
+    const pointer = new THREE.Vector2();
+    const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+    const dragState = { mode: null, index: -1 };
+
+    // TRELLIS 人物 GLB 正面朝 +Z（多视图重建约定，已实测验证）；编辑器人偶正面朝 local -Z，
+    // 恒定 π 偏航对齐两套约定，站/坐/躺的罗盘角语义与人偶完全一致。
+    const CHAR_MODEL_YAW = Math.PI;
+
+    const matchCharacterModel = (char) => {
+      const name = String(char?.name || char?.character || "").trim();
+      if (!name) return null;
+      return charModelsRef.current.get(name)?.root || null;
+    };
+
+    // 真实模型包装：yawGroup 固定 π 偏航（对齐人偶 front=-Z 约定），tipGroup 做姿态
+    // （站/坐＝恒等，躺＝放倒+翻身）；ring/hitDisc 与人偶同款，拾取与选中语义不变。
+    const buildCharacterModelGroup = (modelRoot) => {
+      const wrapper = new THREE.Group();
+      const yawGroup = new THREE.Group();
+      yawGroup.rotation.y = CHAR_MODEL_YAW;
+      const tipGroup = new THREE.Group();
+      yawGroup.add(tipGroup);
+      tipGroup.add(modelRoot.clone(true));
+      wrapper.add(yawGroup);
+      const ring = new THREE.Mesh(
+        new THREE.RingGeometry(0.5, 0.62, 36),
+        new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.9, side: THREE.DoubleSide }),
+      );
+      ring.rotation.x = -Math.PI / 2;
+      ring.position.y = 0.03;
+      ring.visible = false;
+      wrapper.add(ring);
+      const hitDisc = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.5, 0.5, 1.5, 12),
+        new THREE.MeshBasicMaterial({ visible: false }),
+      );
+      hitDisc.position.y = 0.75;
+      hitDisc.userData.charHit = true;
+      wrapper.add(hitDisc);
+      wrapper.userData = { ring, hitDisc, tipGroup, isModel: true };
+      return wrapper;
+    };
+
+    // 真实模型姿态：站/坐直立＋罗盘朝向（wrapper 偏航同人偶）；躺姿 tipGroup Rx(π/2)
+    // 放倒（头朝 local +Z、面朝上），tipGroup Ry(roll) 翻身（up=0/down=π/left=π/2/right=-π/2，
+    // Euler XYZ 下 Ry 先作用于向量、不扰动 +Z 轴上的头向），wrapper 偏航同人偶躺姿（π-H）。
+    const poseCharacterModel = (group, char) => {
+      const { tipGroup } = group.userData;
+      const facing = Number(char?.facing?.yaw);
+      const facingYaw = Number.isFinite(facing) ? ((facing % 360) + 360) % 360 : null;
+      const yaw = facingYaw ?? char.floorRotation ?? char.rotation ?? 0;
+      tipGroup.rotation.set(0, 0, 0);
+      tipGroup.position.set(0, 0, 0);
+      group.rotation.set(0, 0, 0);
+      if (char.pose === "lying") {
+        const floorHead = char.floorHeadDirection ?? char.headDirection ?? yaw;
+        group.rotation.y = Math.PI - (floorHead * Math.PI) / 180;
+        const face = char.lyingFace || "up";
+        const roll = face === "down" ? Math.PI : face === "left" ? Math.PI / 2 : face === "right" ? -Math.PI / 2 : 0;
+        tipGroup.rotation.set(Math.PI / 2, roll, 0);
+        tipGroup.position.y = 0.16;
+      } else {
+        group.rotation.y = -(yaw * Math.PI) / 180;
+      }
+    };
+
+    const syncCharacters = (chars) => {
+      const seen = new Set();
+      chars.forEach((char, index) => {
+        seen.add(index);
+        const modelRoot = matchCharacterModel(char);
+        let entry = mannequins.get(index);
+        if (entry && (entry.modelRoot || null) !== modelRoot) {
+          scene.remove(entry.group);
+          mannequins.delete(index);
+          entry = null;
+        }
+        if (!entry) {
+          const group = modelRoot ? buildCharacterModelGroup(modelRoot) : buildMannequin(PALETTE[index % PALETTE.length]);
+          group.userData.pickKind = "char";
+          entry = { group, modelRoot };
+          mannequins.set(index, entry);
+          scene.add(group);
+        }
+        entry.char = char;
+        if (entry.modelRoot) poseCharacterModel(entry.group, char);
+        else poseMannequin(entry.group, char);
+        const pos = worldFromPercent(charFloor(char).x, charFloor(char).y, char.h || 0);
+        entry.group.position.set(pos.x, pos.y, pos.z);
+      });
+      [...mannequins.entries()].forEach(([index, entry]) => {
+        if (!seen.has(index)) {
+          scene.remove(entry.group);
+          mannequins.delete(index);
+        }
+      });
+    };
+
+    const syncAnchors = (items) => {
+      const seen = new Set();
+      items.forEach((anchor, index) => {
+        seen.add(index);
+        let group = anchorGroups.get(index);
+        if (group) scene.remove(group);
+        group = buildAnchorGroup(anchor, index);
+        group.userData.pickKind = "anchor";
+        group.visible = anchorsVisibleRef.current;
+        anchorGroups.set(index, group);
+        scene.add(group);
+        const anchorPos = worldFromPercent(anchorFloor(anchor).x, anchorFloor(anchor).y);
+        group.position.set(anchorPos.x, 0, anchorPos.z);
+      });
+      [...anchorGroups.keys()].forEach((index) => {
+        if (!seen.has(index)) {
+          scene.remove(anchorGroups.get(index));
+          anchorGroups.delete(index);
+        }
+      });
+    };
+
+    const setSelectionRing = (sel) => {
+      mannequins.forEach((entry, index) => {
+        entry.group.userData.ring.visible = index === sel;
+      });
+    };
+
+    const pick = (event) => {
+      const rect = renderer.domElement.getBoundingClientRect();
+      pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+      pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(pointer, camera);
+      const charGroups = [...mannequins.values()].map((entry) => entry.group);
+      // 锚点方块被隐藏（真实白膜 OBJ 在场）时不参与拾取，避免"拖空气"误移动隐形家具
+      const pickableAnchors = [...anchorGroups.values()].filter((g) => g.visible);
+      const hits = raycaster.intersectObjects([...pickableAnchors, ...charGroups], true);
+      if (hits.length) {
+        let node = hits[0].object;
+        while (node && node.userData?.pickKind !== "char" && node.userData?.pickKind !== "anchor") {
+          node = node.parent;
+        }
+        if (node?.userData?.pickKind === "char") {
+          const found = [...mannequins.entries()].find(([, e]) => e.group === node);
+          if (found) {
+            // 俯视机位下射线总先打到头/肩（y>1.0 恒真），会把拖位置误判成旋转——只在斜视角启用高度启发式
+            const camDir = new THREE.Vector3();
+            camera.getWorldDirection(camDir);
+            const overhead = camDir.y < -0.85;
+            const isHead =
+              hits[0].object === node.userData.head ||
+              hits[0].object === node.userData.nose ||
+              (!overhead && hits[0].point.y - (found[1].group.position.y || 0) > 1.0);
+            return { kind: "char", index: found[0], isHead };
+          }
+        }
+        if (node?.userData?.pickKind === "anchor") {
+          const found = [...anchorGroups.entries()].find(([, g]) => g === node);
+          if (found) return { kind: "anchor", index: found[0] };
+        }
+      }
+      const groundHits = raycaster.intersectObject(ground);
+      return groundHits.length ? { kind: "ground", point: groundHits[0].point } : null;
+    };
+
+    const toPercent = (point) => percentFromWorld(point.x, point.z);
+    const anchorTopAt = (worldX, worldZ) => anchorTopHeightAt(anchorsRef.current || [], worldX, worldZ);
+
+    const onPointerDown = (event) => {
+      const hit = pick(event);
+      if (!hit) return;
+      const shift = event.shiftKey;
+      if (hit.kind === "char") {
+        onSelect?.(hit.index);
+        setSelectionRing(hit.index);
+        dragState.mode = shift || hit.isHead ? "rotate" : "charMove";
+        dragState.index = hit.index;
+        controls.enabled = false;
+        setHint(dragState.mode === "rotate" ? "拖动中：改变朝向（松开完成）" : "拖动人物中：移动站位，拖到家具上自动升到台面");
+      } else if (hit.kind === "anchor") {
+        dragState.mode = shift ? "anchorRotate" : "anchorMove";
+        dragState.index = hit.index;
+        controls.enabled = false;
+        setHint(dragState.mode === "anchorRotate" ? "拖动中：旋转家具朝向" : "拖动家具中：移动参照物位置");
+      } else {
+        onSelect?.(-1);
+        setSelectionRing(-1);
+      }
+    };
+
+    const onPointerMove = (event) => {
+      if (!dragState.mode) return;
+      const rect = renderer.domElement.getBoundingClientRect();
+      pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+      pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(pointer, camera);
+      const point = new THREE.Vector3();
+      if (!raycaster.ray.intersectPlane(groundPlane, point)) return;
+      const percent = toPercent(point);
+      if (dragState.mode === "charMove") {
+        const entry = mannequins.get(dragState.index);
+        if (entry) {
+          const { top } = anchorTopAt(point.x, point.z);
+          const pos = worldFromPercent(percent.x, percent.y, top);
+          entry.group.position.set(pos.x, pos.y, pos.z);
+          onMove?.(dragState.index, { ...percent, h: Math.round(top * 100) / 100 });
+        }
+      } else if (dragState.mode === "anchorMove") {
+        const group = anchorGroups.get(dragState.index);
+        if (group) {
+          const pos = worldFromPercent(percent.x, percent.y);
+          group.position.set(pos.x, 0, pos.z);
+          onAnchorMove?.(dragState.index, percent);
+        }
+      } else if (dragState.mode === "anchorRotate") {
+        const group = anchorGroups.get(dragState.index);
+        if (!group) return;
+        const origin = group.position;
+        const dx = point.x - origin.x;
+        const dz = point.z - origin.z;
+        let deg = (Math.atan2(dx, -dz) * 180) / Math.PI;
+        deg = ((Math.round(deg / 15) * 15) % 360 + 360) % 360;
+        group.rotation.y = Math.PI - (deg * Math.PI) / 180;
+        onAnchorRotate?.(dragState.index, deg);
+      } else if (dragState.mode === "rotate") {
+        const entry = mannequins.get(dragState.index);
+        if (!entry) return;
+        const origin = entry.group.position;
+        const dx = point.x - origin.x;
+        const dz = point.z - origin.z;
+        let deg = (Math.atan2(dx, -dz) * 180) / Math.PI;
+        deg = ((Math.round(deg / 15) * 15) % 360 + 360) % 360;
+        const char = entry.char;
+        const nextChar = { ...char };
+        if (char.pose === "lying") nextChar.floorHeadDirection = deg;
+        else nextChar.floorRotation = deg;
+        if (entry.group.userData.isModel) poseCharacterModel(entry.group, nextChar);
+        else poseMannequin(entry.group, nextChar);
+        onRotate?.(dragState.index, deg, char.pose === "lying");
+      }
+    };
+
+    const onPointerUp = () => {
+      dragState.mode = null;
+      // 场景机位是固定相机（透视对齐不能被轨道拖走），拖拽结束后保持禁用
+      controls.enabled = viewRef.current !== "scene";
+      setHint(
+        viewRef.current === "scene"
+          ? "场景机位＝按底图透视对齐（固定视角，可拖人物/家具微调）· 切「编辑机位」自由旋转"
+          : "拖地面旋转视角 · 拖人物身体移动/拖头部转向 · 拖家具移动 · 按住Shift拖＝旋转朝向",
+      );
+    };
+
+    renderer.domElement.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+
+    const state = {
+      scene,
+      camera,
+      renderer,
+      controls,
+      syncCharacters,
+      syncAnchors,
+      setSelectionRing,
+      mannequins,
+      objGroup,
+      setAnchorsVisible: (v) => {
+        anchorsVisibleRef.current = Boolean(v);
+        anchorGroups.forEach((g) => {
+          g.visible = anchorsVisibleRef.current;
+        });
+      },
+      getBackdrop: () => backdrop,
+      // 视图模式切换：scene＝场景机位（layout.cam 拟合相机，底图摆成满幅成像平面，
+      // 白膜/人物与底图透视逐点对应）；edit＝编辑机位（名义斜视＋自由轨道）。
+      setViewMode: (mode) => {
+        const spec = mode === "scene" ? layoutCamSpec(layoutCamRef.current) : null;
+        if (spec) {
+          camera.position.set(spec.pos[0], spec.pos[1], spec.pos[2]);
+          camera.lookAt(new THREE.Vector3(...spec.lookAt));
+          camera.fov = spec.fov;
+          controls.enabled = false;
+          controls.target.set(spec.lookAt[0], spec.lookAt[1], spec.lookAt[2]);
+          if (backdrop) {
+            // 底图满幅成像：沿视线前方 D 处放板（Sprite 恒面向相机），缩放＝该距离的视锥截面
+            const dir = new THREE.Vector3(...spec.lookAt).sub(camera.position).normalize();
+            const D = Math.max(6, camera.position.distanceTo(new THREE.Vector3(0, 1.2, -4)) + 3);
+            const halfH = Math.tan(((spec.fov / 2) * Math.PI) / 180);
+            backdrop.position.copy(camera.position).addScaledVector(dir, D);
+            backdrop.scale.set(2 * D * halfH * spec.aspect, 2 * D * halfH, 1);
+          }
+        } else {
+          camera.position.set(NOMINAL_CAM.pos[0], NOMINAL_CAM.pos[1], NOMINAL_CAM.pos[2]);
+          camera.lookAt(new THREE.Vector3(...NOMINAL_CAM.lookAt));
+          camera.fov = NOMINAL_CAM.fov;
+          controls.enabled = true;
+          controls.target.set(NOMINAL_CAM.lookAt[0], NOMINAL_CAM.lookAt[1], NOMINAL_CAM.lookAt[2]);
+          if (backdrop?.userData?.defaultPos) {
+            backdrop.position.copy(backdrop.userData.defaultPos);
+            backdrop.scale.copy(backdrop.userData.defaultScale);
+          }
+        }
+        camera.updateProjectionMatrix();
+      },
+      disposed: false,
+    };
+    stateRef.current = state;
+    syncCharacters(characters);
+    syncAnchors(anchors);
+    setSelectionRing(selected);
+    state.setViewMode(viewRef.current);
+
+    const loop = () => {
+      if (state.disposed) return;
+      controls.update();
+      renderer.render(scene, camera);
+      state.raf = requestAnimationFrame(loop);
+    };
+    loop();
+
+    const ro = new ResizeObserver(() => {
+      const w = mount.clientWidth || width;
+      const h = mount.clientHeight || height;
+      applyViewport(w, h);
+    });
+    ro.observe(mount);
+
+    return () => {
+      state.disposed = true;
+      cancelAnimationFrame(state.raf);
+      ro.disconnect();
+      renderer.domElement.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      controls.dispose();
+      renderer.dispose();
+      // 强制归还 WebGL 上下文：浏览器全局上下文数量有限（Chrome 约 16 个），
+      // 只 dispose 不 forceContextLoss 会让上下文悬空等 GC，反复开关面板耗尽后新面板黑屏。
+      renderer.forceContextLoss();
+      if (renderer.domElement.parentNode === mount) mount.removeChild(renderer.domElement);
+      stateRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    charactersRef.current = characters;
+    const state = stateRef.current;
+    if (!state) return;
+    state.syncCharacters(characters);
+    state.setSelectionRing(selected);
+  }, [characters, selected]);
+
+  // 人物真实模型加载：characterModels 变化时按名增量加载 GLB（约 8-11MB），
+  // 加载完成后重跑 syncCharacters 把对应胶囊替换成真实模型；删除的模型回退胶囊。
+  useEffect(() => {
+    const state = stateRef.current;
+    if (!state) return;
+    const models = charModelsRef.current;
+    const wanted = new Map();
+    for (const m of Array.isArray(characterModels) ? characterModels : []) {
+      const name = String(m?.name || "").trim();
+      if (name && m?.glbUrl) wanted.set(name, m.glbUrl);
+    }
+    for (const [name, entry] of [...models.entries()]) {
+      if (wanted.get(name) !== entry.url) models.delete(name);
+    }
+    let cancelled = false;
+    const loader = new GLTFLoader();
+    for (const [name, url] of wanted) {
+      if (models.has(name)) continue;
+      loader.load(
+        url,
+        (gltf) => {
+          if (cancelled || state.disposed) return;
+          models.set(name, { url, root: gltf.scene });
+          state.syncCharacters(charactersRef.current);
+        },
+        undefined,
+        (error) => console.error(`[Block3DEditor] 人物模型「${name}」加载失败`, error),
+      );
+    }
+    state.syncCharacters(charactersRef.current);
+    return () => {
+      cancelled = true;
+    };
+  }, [characterModels]);
+
+  useEffect(() => {
+    anchorsRef.current = anchors;
+    const state = stateRef.current;
+    if (!state) return;
+    state.syncAnchors(anchors);
+  }, [anchors]);
+
+  useEffect(() => {
+    const state = stateRef.current;
+    if (!state) return;
+    state.setAnchorsVisible(showAnchors);
+  }, [showAnchors]);
+
+  // 白模 OBJ：整只房间 shell 按 sceneObjPlacement 摆进同一地板系，人偶/家具/相机天然对齐。
+  // 变换语义（shared/sceneObjPlacement）：world = postTranslate + scale × (P − preTranslate)，
+  // preTranslate 是 img2scene 房间左下角（物体原点）。THREE 层级给出
+  // world = grp.position + grp.scale × (root.position + P)，因此 root.position 必须取 **−pre**。
+  // 早期版本直接 root.position=+pre，壳被甩到 x≈−10 / z≈−22（地板外+雾终点），视口"变空"。
+  const applyObjTransform = () => {
+    const state = stateRef.current;
+    const root = objRootRef.current;
+    if (!state || !root) return;
+    const grp = state.objGroup;
+    const p = objPlacement || {};
+    const s = Number(p.scale) || 1;
+    const pre = p.preTranslate || [0, 0, 0];
+    root.position.set(-pre[0], -pre[1], -pre[2]);
+    grp.scale.set(s, s, s);
+    grp.position.set(...(p.postTranslate || [0, 0, 0]));
+  };
+
+  useEffect(() => {
+    const state = stateRef.current;
+    if (!state) return;
+    const grp = state.objGroup;
+    if (!glbUrl) {
+      if (glbRootRef.current) {
+        grp.remove(glbRootRef.current);
+        glbRootRef.current = null;
+      }
+      return;
+    }
+    if (glbRootRef.current) return; // 已加载，切换 url 由 cleanup 分支处理
+    // TRELLIS 贴图白膜：保留原材质（烘焙贴图），恒等变换（产物已归一化到本地板系）。
+    // GLB 在场时旧 objUrl 白壳让位，避免双重墙体。
+    const glbLoader = new GLTFLoader();
+    glbLoader.load(
+      glbUrl,
+      (gltf) => {
+        if (state.disposed) return;
+        const root = gltf.scene;
+        glbRootRef.current = root;
+        if (objRootRef.current) {
+          grp.remove(objRootRef.current);
+          objRootRef.current = null;
+        }
+        // 复位 img2scene 白壳留下的组变换——TRELLIS GLB 已归一化，直接恒等入场景。
+        grp.scale.set(1, 1, 1);
+        grp.position.set(0, 0, 0);
+        grp.add(root);
+        grp.visible = true;
+      },
+      undefined,
+      (error) => {
+        console.error("[Block3DEditor] TRELLIS GLB 白膜加载失败", error);
+      },
+    );
+  }, [glbUrl]);
+
+  useEffect(() => {
+    const state = stateRef.current;
+    if (!state) return;
+    const grp = state.objGroup;
+    // GLB 贴图白膜在场时不再加载 objUrl 白壳。
+    if (glbUrl || glbRootRef.current) return;
+    if (!objUrl) {
+      grp.clear();
+      objRootRef.current = null;
+      return;
+    }
+    if (objRootRef.current) {
+      rootShellMaterial(objRootRef.current, objOpacity);
+      applyObjTransform();
+      return;
+    }
+    const loader = new OBJLoader();
+    loader.load(
+      objUrl,
+      (root) => {
+        if (state.disposed) return;
+        objRootRef.current = root;
+        rootShellMaterial(root, objOpacity);
+        grp.add(root);
+        applyObjTransform();
+        grp.visible = true;
+      },
+      undefined,
+      (error) => {
+        console.error("[Block3DEditor] 白模 OBJ 加载失败", error);
+      },
+    );
+    return () => {
+      // 仅在卸载时清理由 dispose 负责；切换 url 不触发本分支。
+    };
+  }, [objUrl]);
+
+  useEffect(() => {
+    if (!objRootRef.current) return;
+    rootShellMaterial(objRootRef.current, objOpacity);
+    if (glbRootRef.current) return; // GLB 白膜在场时 grp 保持恒等，白壳变换不再套用
+    applyObjTransform();
+  }, [objPlacement, objOpacity]);
+
+  useEffect(() => {
+    let tries = 0;
+    const timer = setInterval(() => {
+      const state = stateRef.current;
+      const backdrop = state?.getBackdrop?.();
+      if (backdrop || !state || tries > 40) {
+        if (backdrop) backdrop.visible = showBackdrop;
+        clearInterval(timer);
+        return;
+      }
+      tries += 1;
+    }, 150);
+    return () => clearInterval(timer);
+  }, [showBackdrop]);
+
+  return (
+    <div className="block3d-wrap">
+      <div ref={mountRef} className="block3d-canvas" />
+      {layoutCam && (
+        <div className="block3d-view-toggle">
+          <button
+            type="button"
+            className={`block3d-view-button${view === "scene" ? " is-active" : ""}`}
+            onClick={() => switchView("scene")}
+          >
+            场景机位
+          </button>
+          <button
+            type="button"
+            className={`block3d-view-button${view === "edit" ? " is-active" : ""}`}
+            onClick={() => switchView("edit")}
+          >
+            编辑机位
+          </button>
+        </div>
+      )}
+      <div className="block3d-hint">{hint}</div>
+    </div>
+  );
+}

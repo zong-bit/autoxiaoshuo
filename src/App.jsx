@@ -1,0 +1,1957 @@
+import { useEffect, useRef, useState } from "react";
+import { Clapperboard, Radio, Bot, Cpu, CircleAlert, CheckCircle2, Settings2, X, Timer, Mic, ChevronUp } from "lucide-react";
+import { api } from "./api.js";
+import { assetAvailable } from "./lib/assets.js";
+import ReferencePanel from "./components/ReferencePanel.jsx";
+import StoryPanel from "./components/StoryPanel.jsx";
+import SegmentsPanel from "./components/SegmentsPanel.jsx";
+import AutoPreviewRunner from "./components/AutoPreviewRunner.jsx";
+import SettingsPanel from "./components/SettingsPanel.jsx";
+import RunPanel from "./components/RunPanel.jsx";
+import GeneratedMediaPanel from "./components/GeneratedMediaPanel.jsx";
+import OriginalFixModal from "./components/OriginalFixModal.jsx";
+import CameraRepairModal from "./components/CameraRepairModal.jsx";
+import ScriptAuditModal from "./components/ScriptAuditModal.jsx";
+import PositionConfirmModal from "./components/PositionConfirmModal.jsx";
+import WhiteMembraneConfirmModal from "./components/WhiteMembraneConfirmModal.jsx";
+import ScenePrevizPanel from "./components/ScenePrevizPanel.jsx";
+import { Boxes } from "lucide-react";
+
+const RUNNING_STATUS = new Set(["queued", "running", "segmenting", "generating"]);
+
+let soundContext = null;
+
+function playCompleteSound() {
+  try {
+    soundContext =
+      soundContext ||
+      new (window.AudioContext || window.webkitAudioContext)();
+    const context = soundContext;
+    const now = context.currentTime;
+    const oscillator = context.createOscillator();
+    const gain = context.createGain();
+    oscillator.type = "sine";
+    oscillator.frequency.setValueAtTime(880, now);
+    oscillator.frequency.exponentialRampToValueAtTime(1320, now + 0.12);
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.exponentialRampToValueAtTime(0.22, now + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.4);
+    oscillator.connect(gain);
+    gain.connect(context.destination);
+    oscillator.start(now);
+    oscillator.stop(now + 0.45);
+  } catch {
+    // Sound is optional.
+  }
+}
+
+function collectLogicIssues(segments) {
+  const issues = [];
+  for (const segment of segments || []) {
+    const reason = String(segment.fitCheck?.reason || "");
+    if (/逻辑|机位|矛盾|朝向|关系|原文/.test(reason)) {
+      issues.push({ title: segment.title || "分段", reason });
+    }
+  }
+  return issues.slice(0, 5);
+}
+
+function formatTime(seconds) {
+  const total = Math.max(0, Math.round(Number(seconds) || 0));
+  const minutes = Math.floor(total / 60);
+  const rest = total % 60;
+  return `${String(minutes).padStart(2, "0")}:${String(rest).padStart(2, "0")}`;
+}
+
+function timeToSeconds(value) {
+  const match = String(value || "").match(/^(\d{1,2}):(\d{2})$/);
+  return match ? Number(match[1]) * 60 + Number(match[2]) : 0;
+}
+
+function reindexSegments(segments) {
+  let cursor = 0;
+  return segments.map((segment, index) => {
+    const duration = Math.max(1, Number(segment.durationSeconds) || 10);
+    const startTime = formatTime(cursor);
+    cursor += duration;
+    const endTime = formatTime(cursor);
+    return {
+      ...segment,
+      order: index + 1,
+      startTime,
+      endTime,
+    };
+  });
+}
+
+export default function App() {
+  const [settings, setSettings] = useState(null);
+  const [images, setImages] = useState([]);
+  const [projects, setProjects] = useState([]);
+  const [activeProjectId, setActiveProjectId] = useState(null);
+  const [story, setStory] = useState("");
+  const [inputMode, setInputMode] = useState(
+    () => localStorage.getItem("workbench-input-mode") || "novel",
+  );
+  const [notes, setNotes] = useState("");
+  const [duration, setDuration] = useState(10);
+  const [segments, setSegments] = useState([]);
+  const [selectedIndex, setSelectedIndex] = useState(0);
+  const [segmenting, setSegmenting] = useState(false);
+  const [expanding, setExpanding] = useState(false);
+  const [reenriching, setReenriching] = useState(false);
+  const [logicChecking, setLogicChecking] = useState(false);
+  const [cameraChecking, setCameraChecking] = useState(false);
+  const [selfChecking, setSelfChecking] = useState(false);
+  const [reattributing, setReattributing] = useState(false);
+  const [hqExporting, setHqExporting] = useState(false);
+  const [deletingJobIds, setDeletingJobIds] = useState([]);
+  const [originalFixModal, setOriginalFixModal] = useState(null);
+  const [cameraProposal, setCameraProposal] = useState(null);
+  const [scriptAuditResult, setScriptAuditResult] = useState(null);
+  const [auditingScript, setAuditingScript] = useState(false);
+  const [status, setStatus] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [engine, setEngine] = useState("comfy");
+  const [jobId, setJobId] = useState(null);
+  const [job, setJob] = useState(null);
+  const [jobs, setJobs] = useState([]);
+  const [generating, setGenerating] = useState(false);
+  const [manualPrompt, setManualPrompt] = useState("");
+  const [manualPromptConstraintsLength, setManualPromptConstraintsLength] = useState(0);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [imageJobType, setImageJobType] = useState(null);
+  const [generatingMissing, setGeneratingMissing] = useState(false);
+  const [scriptIssue, setScriptIssue] = useState(null);
+  const [storyEditOpen, setStoryEditOpen] = useState(false);
+  const [storyDraft, setStoryDraft] = useState("");
+  const refreshTimer = useRef(null);
+  const lastJobStatusRef = useRef(null);
+  const imagesCountRef = useRef(0);
+  const imageSaveTimers = useRef(new Map());
+  const segmentingRef = useRef(false);
+  const expandingRef = useRef(false);
+  const reenrichingRef = useRef(false);
+  const logicCheckingRef = useRef(false);
+  const cameraCheckingRef = useRef(false);
+  const selfCheckingRef = useRef(false);
+  const cameraProposalResolver = useRef(null);
+  const auditingScriptRef = useRef(false);
+  const [leftWidth, setLeftWidth] = useState(() => {
+    const saved = Number(localStorage.getItem("workbench-left-width"));
+    return saved >= 300 && saved <= 620 ? saved : 420;
+  });
+  const [rightWidth, setRightWidth] = useState(() => {
+    const saved = Number(localStorage.getItem("workbench-right-width"));
+    return saved >= 320 && saved <= 560 ? saved : 420;
+  });
+  const [bottomHeight, setBottomHeight] = useState(() => {
+    const saved = Number(localStorage.getItem("workbench-bottom-height"));
+    return saved >= 180 && saved <= 480 ? saved : 280;
+  });
+  const [centerTopHeight, setCenterTopHeight] = useState(() => {
+    const saved = Number(localStorage.getItem("workbench-center-top-height"));
+    return saved >= 180 && saved <= 520 ? saved : 300;
+  });
+  const [mediaPanelCollapsed, setMediaPanelCollapsed] = useState(() => {
+    try {
+      return localStorage.getItem("mediaPanelCollapsed") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [resizeMode, setResizeMode] = useState(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [audioAssetCount, setAudioAssetCount] = useState(0);
+  const [scenePrevizOpen, setScenePrevizOpen] = useState(false);
+
+  useEffect(() => {
+    const refresh = () => {
+      api
+        .listAudioAssets()
+        .then((payload) => setAudioAssetCount((payload.assets || []).length))
+        .catch(() => setAudioAssetCount(0));
+    };
+    refresh();
+    const timer = setInterval(refresh, 15000);
+    return () => clearInterval(timer);
+  }, [settingsOpen]);
+
+  const parallelNodeCount = (status?.comfyNodes || []).filter(
+    (node) => node?.id !== "primary" && node?.baseUrl && node.ok,
+  ).length;
+  const parallelScenesOn = status?.parallelScenes !== false;
+
+  const refreshJob = async (id = jobId) => {
+    if (!id) return;
+    try {
+      const next = await api.getJob(id);
+      if (
+        next.status === "completed" &&
+        lastJobStatusRef.current &&
+        lastJobStatusRef.current !== "completed"
+      ) {
+        playCompleteSound();
+      }
+      lastJobStatusRef.current = next.status;
+      setJob(next);
+      if (Array.isArray(next.segments) && next.segments.some((segment) => segment.fitCheck || segment.expandedText)) {
+        setSegments(next.segments);
+      }
+      const jobImageCount = Array.isArray(next.images) ? next.images.length : 0;
+      if (jobImageCount > imagesCountRef.current) {
+        api
+          .listImages()
+          .then((list) => setImages(list))
+          .catch(() => {});
+      }
+      setJobs((prev) => {
+        const exists = prev.some((item) => item.id === next.id);
+        return exists ? prev.map((item) => (item.id === next.id ? next : item)) : [next, ...prev];
+      });
+      setGenerating(RUNNING_STATUS.has(next.status));
+    } catch {
+      // The job may have disappeared during a server restart.
+    }
+  };
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const [nextSettings, nextImages, jobs, nextProjects] = await Promise.all([
+          api.getSettings(),
+          api.listImages(),
+          api.listJobs(),
+          api.listProjects(),
+        ]);
+        setSettings(nextSettings);
+        setDuration(nextSettings.generation?.defaultDuration ?? 10);
+        setEngine(nextSettings.app?.demoMode ? "demo" : "comfy");
+        setImages(nextImages);
+        setJobs(jobs);
+        setProjects(nextProjects);
+        if (jobs.length) {
+          setJobId(jobs[0].id);
+          setJob(jobs[0]);
+          setGenerating(RUNNING_STATUS.has(jobs[0].status));
+        }
+        checkStatus();
+      } catch (loadError) {
+        setError(loadError.message);
+      }
+    })();
+  }, []);
+
+  useEffect(() => {
+    imagesCountRef.current = images.length;
+  }, [images]);
+
+  useEffect(() => {
+    if (!jobId) return undefined;
+    const source = new EventSource(`/api/jobs/${jobId}/events`);
+    source.addEventListener("snapshot", (event) => {
+      const payload = JSON.parse(event.data);
+      if (
+        payload.job.status === "completed" &&
+        lastJobStatusRef.current &&
+        lastJobStatusRef.current !== "completed"
+      ) {
+        playCompleteSound();
+      }
+      lastJobStatusRef.current = payload.job.status;
+      setJob(payload.job);
+      if (Array.isArray(payload.job.segments) && payload.job.segments.some((segment) => segment.fitCheck || segment.expandedText)) {
+        setSegments(payload.job.segments);
+      }
+      setJobs((prev) => {
+        const exists = prev.some((item) => item.id === payload.job.id);
+        return exists ? prev.map((item) => (item.id === payload.job.id ? payload.job : item)) : [payload.job, ...prev];
+      });
+      setGenerating(RUNNING_STATUS.has(payload.job.status));
+      const jobImageCount = Array.isArray(payload.job.images) ? payload.job.images.length : 0;
+      if (jobImageCount > imagesCountRef.current) {
+        api
+          .listImages()
+          .then((list) => setImages(list))
+          .catch(() => {});
+      }
+    });
+    source.addEventListener("message", () => {
+      clearTimeout(refreshTimer.current);
+      refreshTimer.current = setTimeout(() => refreshJob(jobId), 120);
+    });
+    source.onerror = () => {
+      // EventSource retries automatically; the REST refresh keeps state current.
+    };
+    return () => {
+      clearTimeout(refreshTimer.current);
+      source.close();
+    };
+  }, [jobId]);
+
+  useEffect(() => {
+    localStorage.setItem("workbench-left-width", String(leftWidth));
+  }, [leftWidth]);
+
+  useEffect(() => {
+    localStorage.setItem("workbench-right-width", String(rightWidth));
+  }, [rightWidth]);
+
+  useEffect(() => {
+    localStorage.setItem("workbench-bottom-height", String(bottomHeight));
+  }, [bottomHeight]);
+
+  useEffect(() => {
+    localStorage.setItem("workbench-center-top-height", String(centerTopHeight));
+  }, [centerTopHeight]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("mediaPanelCollapsed", mediaPanelCollapsed ? "1" : "0");
+    } catch {
+      // localStorage 不可用时忽略。
+    }
+  }, [mediaPanelCollapsed]);
+
+  const startResize = (mode, event, getStart) => {
+    event.preventDefault();
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const startValue = getStart();
+    setResizeMode(mode);
+    const onMove = (moveEvent) => {
+      if (mode === "left") {
+        setLeftWidth(Math.min(620, Math.max(300, startValue + moveEvent.clientX - startX)));
+      } else if (mode === "right") {
+        setRightWidth(Math.min(560, Math.max(320, startValue - (moveEvent.clientX - startX))));
+      } else if (mode === "bottom") {
+        setBottomHeight(Math.min(480, Math.max(180, startValue - (moveEvent.clientY - startY))));
+      } else if (mode === "center") {
+        setCenterTopHeight(Math.min(520, Math.max(180, startValue + (moveEvent.clientY - startY))));
+      }
+    };
+    const onUp = () => {
+      setResizeMode(null);
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const checkStatus = async () => {
+    setStatus(await api.status());
+  };
+
+  const saveSettings = async (nextSettings) => {
+    setSaving(true);
+    try {
+      const saved = await api.saveSettings(nextSettings);
+      setSettings(saved);
+      setDuration(saved.generation?.defaultDuration ?? duration);
+      setEngine(saved.app?.demoMode ? "demo" : "comfy");
+      await checkStatus();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const uploadFiles = async (files) => {
+    const accepted = Array.from(files || []);
+    if (!accepted.length) return;
+    setUploading(true);
+    setError("");
+    try {
+      for (const file of accepted) {
+        await api.uploadImage(file, "", "character");
+      }
+      setImages(await api.listImages());
+    } catch (uploadError) {
+      setError(uploadError.message);
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const updateImage = (id, patch) => {
+    setImages((prev) => prev.map((image) => (image.id === id ? { ...image, ...patch } : image)));
+    clearTimeout(imageSaveTimers.current.get(id));
+    const timer = setTimeout(async () => {
+      imageSaveTimers.current.delete(id);
+      try {
+        const saved = await api.updateImage(id, patch);
+        setImages((prev) => prev.map((image) => (image.id === id ? { ...image, ...saved } : image)));
+      } catch (updateError) {
+        setError(updateError.message);
+      }
+    }, 450);
+    imageSaveTimers.current.set(id, timer);
+  };
+
+  const flushImageSaves = () => new Promise((resolve) => setTimeout(resolve, 500));
+
+  const makeProjectTitle = (storyText) => {
+    const firstLine = String(storyText || "")
+      .trim()
+      .split(/\r?\n/)[0]
+      .replace(/\s+/g, " ")
+      .slice(0, 30);
+    return firstLine || "未命名剧本";
+  };
+
+  const persistSegments = async (
+    segmentsToSave,
+    notesOverride = notes,
+    storyOverride = story,
+  ) => {
+    const existing = activeProjectId
+      ? projects.find((project) => project.id === activeProjectId)
+      : projects.find((project) => project.story === story);
+    const saved = await api.saveProject({
+      id: existing?.id,
+      title: existing?.title || makeProjectTitle(storyOverride),
+      story: storyOverride,
+      notes: notesOverride,
+      segments: segmentsToSave,
+      images,
+    });
+    setActiveProjectId(saved.id);
+    setProjects(await api.listProjects());
+    return saved.id;
+  };
+
+  const saveCurrentProject = async () => {
+    if (!story.trim()) return;
+    try {
+      await flushImageSaves();
+      await persistSegments(segments);
+    } catch (saveError) {
+      setError(saveError.message);
+    }
+  };
+
+  const loadProject = async (id) => {
+    try {
+      const project = await api.getProject(id);
+      setStory(project.story || "");
+      setNotes(project.notes || "");
+      setSegments(reindexSegments(project.segments || []));
+      setSelectedIndex(0);
+      setActiveProjectId(id);
+    } catch (loadError) {
+      setError(loadError.message);
+    }
+  };
+
+  const deleteCurrentProject = async () => {
+    if (!activeProjectId) return;
+    await api.deleteProject(activeProjectId);
+    setActiveProjectId(null);
+    setSegments([]);
+    setSelectedIndex(0);
+    setProjects(await api.listProjects());
+  };
+
+  const deleteImage = async (id) => {
+    clearTimeout(imageSaveTimers.current.get(id));
+    imageSaveTimers.current.delete(id);
+    await api.deleteImage(id);
+    setImages((prev) => prev.filter((image) => image.id !== id));
+  };
+
+  const runScriptAudit = async () => {
+    if (!story.trim() || auditingScriptRef.current) return;
+    auditingScriptRef.current = true;
+    setAuditingScript(true);
+    setError("");
+    setNotice("");
+    try {
+      const result = await api.scriptAudit({
+        story,
+        notes,
+        images,
+        demoMode: engine === "demo",
+      });
+      if (result.story) setStory(result.story);
+      if (result.notes !== undefined) setNotes(result.notes);
+      const nextSegments = segments.map((segment) => {
+        let text = String(segment.storyText || "");
+        for (const fix of result.appliedFixes || []) {
+          if (fix.sentence) {
+            text = text
+              .split(fix.sentence)
+              .join(fix.replacement || fix.sentence);
+          }
+        }
+        return { ...segment, storyText: text };
+      });
+      setSegments(nextSegments);
+      setScriptAuditResult(result);
+      playCompleteSound();
+      try {
+        const savedId = await persistSegments(
+          nextSegments,
+          result.notes || notes,
+          result.story || story,
+        );
+        if (savedId) {
+          const reloaded = await api.getProject(savedId);
+          if (reloaded) {
+            setStory(reloaded.story || "");
+            setNotes(reloaded.notes || "");
+            setSegments(reloaded.segments || []);
+          }
+        }
+      } catch (saveError) {
+        setError(`剧本预审完成，但自动保存失败：${saveError.message}`);
+      }
+    } catch (auditError) {
+      setError(auditError.message);
+    } finally {
+      auditingScriptRef.current = false;
+      setAuditingScript(false);
+    }
+  };
+
+  const nextAuditRound = () => {
+    setScriptAuditResult(null);
+    runScriptAudit();
+  };
+
+  const generateSegments = async () => {
+    if (segmentingRef.current) return;
+    segmentingRef.current = true;
+    setSegmenting(true);
+    setError("");
+    setManualPrompt("");
+    try {
+      await flushImageSaves();
+      const result = await api.segment({
+        story,
+        notes,
+        defaultDuration: duration,
+        demoMode: engine === "demo",
+        images,
+        ...(inputMode === "screenplay" ? { inputMode: "screenplay" } : {}),
+      });
+      const nextNotes = result.notes || notes;
+      setNotes(nextNotes);
+      setSegments(reindexSegments(result.segments));
+      setSelectedIndex(0);
+      playCompleteSound();
+      const logicIssues = collectLogicIssues(result.segments);
+      if (logicIssues.length) {
+        setScriptIssue({ source: "分段", issues: logicIssues });
+      }
+      try {
+        await persistSegments(result.segments, nextNotes);
+      } catch (saveError) {
+        setError(`分段完成，但自动保存失败：${saveError.message}`);
+      }
+      if (localStorage.getItem("workbench-full-auto") !== "0") {
+        setNotice("分段完成，已按全自动模式继续生成");
+        await startAll({
+          engine,
+          useLastFrame: true,
+          startIndex: 0,
+          fullAuto: true,
+          initialSegments: result.segments,
+        });
+      }
+    } catch (segmentError) {
+      setError(segmentError.message);
+    } finally {
+      segmentingRef.current = false;
+      setSegmenting(false);
+    }
+  };
+
+  const expandAllSegments = async () => {
+    if (!segments.length || expandingRef.current) return;
+    expandingRef.current = true;
+    setExpanding(true);
+    setError("");
+    setManualPrompt("");
+    try {
+      await flushImageSaves();
+      const result = await api.expand({
+        story,
+        notes,
+        segments,
+        images,
+        demoMode: engine === "demo",
+        defaultDuration: duration,
+      });
+      setSegments(reindexSegments(result.segments));
+      setSelectedIndex(0);
+      playCompleteSound();
+      const logicIssues = collectLogicIssues(result.segments);
+      if (logicIssues.length) {
+        setScriptIssue({ source: "时长检测", issues: logicIssues });
+      }
+      try {
+        await persistSegments(result.segments);
+      } catch (saveError) {
+        setError(`时长检测完成，但自动保存失败：${saveError.message}`);
+      }
+    } catch (expandError) {
+      setError(expandError.message);
+    } finally {
+      expandingRef.current = false;
+      setExpanding(false);
+    }
+  };
+
+  const reenrichSegments = async () => {
+    if (!segments.length || reenrichingRef.current) return;
+    reenrichingRef.current = true;
+    setReenriching(true);
+    setError("");
+    setManualPrompt("");
+    try {
+      await flushImageSaves();
+      const result = await api.reenrich({
+        story,
+        notes,
+        segments,
+        images,
+        demoMode: engine === "demo",
+        defaultDuration: duration,
+      });
+      setSegments(reindexSegments(result.segments));
+      setSelectedIndex(0);
+      playCompleteSound();
+      setNotice(`导演细化完成，共 ${result.count || result.segments.length} 段`);
+      try {
+        await persistSegments(result.segments);
+      } catch (saveError) {
+        setError(`导演细化完成，但自动保存失败：${saveError.message}`);
+      }
+    } catch (reenrichError) {
+      setError(reenrichError.message);
+    } finally {
+      reenrichingRef.current = false;
+      setReenriching(false);
+    }
+  };
+
+  const runLogicCheckFlow = async ({
+    initialSegments,
+    initialNotes,
+    initialStory,
+    signal,
+    onStatus,
+    onlyFailed = false,
+    segmentIds = null,
+    originalFixes = null,
+  }) => {
+    let working = initialSegments;
+    let nextNotes = initialNotes;
+    let nextStory = initialStory;
+    let fixed = 0;
+    let unresolved = 0;
+    let skipped = 0;
+    const idSet =
+      Array.isArray(segmentIds) && segmentIds.length
+        ? new Set(segmentIds.map(String))
+        : null;
+    const targets = working
+      .map((segment, index) => ({ segment, index }))
+      .filter(({ segment }) =>
+        idSet
+          ? idSet.has(String(segment.id))
+          : onlyFailed
+            ? segment.logicCheck?.passed === false
+            : true,
+      );
+    for (let i = 0; i < targets.length; i += 1) {
+      const { segment, index } = targets[i];
+      if (signal?.aborted) {
+        const error = new Error("This operation was aborted");
+        error.name = "AbortError";
+        throw error;
+      }
+      onStatus?.(`逻辑/机位检测：${i + 1}/${targets.length}…`);
+      let result;
+      try {
+        result = await api.logicCheck({
+          story: nextStory,
+          notes: nextNotes,
+          segments: working,
+          images,
+          demoMode: engine === "demo",
+          defaultDuration: duration,
+          sequential: true,
+          segmentIds: [segment.id],
+          originalFixes,
+        }, signal);
+      } catch (error) {
+        skipped += 1;
+        onStatus?.(`逻辑/机位检测：${i + 1}/${targets.length} 检测失败，已跳过…`);
+        continue;
+      }
+      working = reindexSegments(result.segments);
+      if (result.story) nextStory = result.story;
+      const targetId = String(segment.id || "");
+      const issueForTarget = result.issues.find(
+        (item) => String(item.segmentId || "") === targetId,
+      );
+      if (targetId && !issueForTarget) {
+        working = working.map((item) => {
+          if (String(item.id || "") !== targetId) return item;
+          return {
+            ...item,
+            logicCheck: {
+              passed: true,
+              issues: "",
+              fixedBy: null,
+              error: false,
+              originalFixes: [],
+            },
+            cameraCheck: {
+              passed: true,
+              issues: "",
+              fixedBy: null,
+              error: false,
+            },
+          };
+        });
+      }
+      setSegments(working);
+      if (nextStory !== initialStory) setStory(nextStory);
+      const issue = result.issues.find(
+        (item) => item.segmentId === segment.id,
+      );
+      if (issue?.resolved === true) fixed += 1;
+      else if (issue) unresolved += 1;
+      try {
+        await persistSegments(working, nextNotes, nextStory);
+      } catch (saveError) {
+        setError(`第 ${index + 1} 段检测完成，但自动保存失败：${saveError.message}`);
+      }
+      const originalIssues = result.issues.filter(
+        (item) => Array.isArray(item.originalFixes) && item.originalFixes.length,
+      );
+      if (originalIssues.length) {
+        setOriginalFixModal({
+          items: originalIssues.map((issue) => ({
+            segmentId: issue.segmentId,
+            title: issue.title,
+            fixes: issue.originalFixes,
+          })),
+        });
+        onStatus?.(`第 ${index + 1} 段检测到原文冲突，等待确认…`);
+        return {
+          segments: working,
+          notes: nextNotes,
+          story: nextStory,
+          fixed,
+          unresolved,
+          skipped,
+          stoppedByOriginal: true,
+        };
+      }
+    }
+    return {
+      segments: working,
+      notes: nextNotes,
+      story: nextStory,
+      fixed,
+      unresolved,
+      skipped,
+      stoppedByOriginal: false,
+    };
+  };
+
+  const runLogicCheck = async ({ onlyFailed = false, segmentIds, originalFixes } = {}) => {
+    if (!segments.length || logicCheckingRef.current) return;
+    logicCheckingRef.current = true;
+    setLogicChecking(true);
+    setOriginalFixModal(null);
+    setError("");
+    setNotice("");
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 60 * 60 * 1000);
+    try {
+      const result = await runLogicCheckFlow({
+        initialSegments: segments,
+        initialNotes: notes,
+        initialStory: story,
+        signal: controller.signal,
+        onStatus: (message) => setNotice(message),
+        onlyFailed,
+        segmentIds,
+        originalFixes,
+      });
+      playCompleteSound();
+      if (result.stoppedByOriginal) return;
+      if (result.fixed + result.unresolved + result.skipped > 0) {
+        setNotice(
+          `逻辑/机位检测完成：修复 ${result.fixed} 段，未通过 ${result.unresolved} 段${
+            result.skipped ? `，检测失败跳过 ${result.skipped} 段` : ""
+          }`,
+        );
+      } else {
+        setNotice("逻辑/机位检测完成，未发现逻辑问题");
+      }
+    } catch (logicError) {
+      if (logicError.name === "AbortError") {
+        setError("逻辑/机位检测超过 60 分钟已自动停止，已完成片段已保存");
+      } else {
+        setError(logicError.message);
+      }
+    } finally {
+      clearTimeout(timeout);
+      logicCheckingRef.current = false;
+      setLogicChecking(false);
+    }
+  };
+
+  const repairFailedSegments = () => runLogicCheck({ onlyFailed: true });
+
+  const repairSegment = (index) => {
+    const segment = segments[index];
+    if (segment) runLogicCheck({ segmentIds: [segment.id] });
+  };
+
+  const applyOriginalFixes = async (items) => {
+    setOriginalFixModal(null);
+    const fixes = items.flatMap((item) =>
+      (item.fixes || []).map((fix) => ({
+        segmentId: item.segmentId,
+        sentence: fix.sentence,
+        replacement: fix.replacement,
+      })),
+    );
+    const segmentIds = [...new Set(items.map((item) => item.segmentId))];
+    await runLogicCheck({ segmentIds, originalFixes: fixes });
+  };
+
+  const applyCameraProposal = () => {
+    const resolve = cameraProposalResolver.current;
+    cameraProposalResolver.current = null;
+    setCameraProposal(null);
+    if (resolve) resolve(true);
+  };
+
+  const rejectCameraProposal = () => {
+    const resolve = cameraProposalResolver.current;
+    cameraProposalResolver.current = null;
+    setCameraProposal(null);
+    if (resolve) resolve(false);
+  };
+
+  const runCameraFlow = async ({
+    segments: initialSegments,
+    notes: initialNotes,
+    signal,
+    onStatus,
+  }) => {
+    let working = initialSegments;
+    let nextNotes = initialNotes;
+    let fixed = 0;
+    let unresolved = 0;
+    let skipped = 0;
+    const targets = working
+      .map((segment, index) => ({ segment, index }))
+      .filter(
+        ({ segment }) =>
+          segment.cameraCheck?.passed !== true &&
+          Array.isArray(segment.shots) &&
+          segment.shots.length > 0 &&
+          segment.manualCameras !== true,
+      );
+    for (let i = 0; i < targets.length; i += 1) {
+      const { segment, index } = targets[i];
+      if (signal?.aborted) {
+        const error = new Error("This operation was aborted");
+        error.name = "AbortError";
+        throw error;
+      }
+      onStatus?.(`机位检测：${i + 1}/${targets.length}…`);
+      let result;
+      try {
+        result = await api.cameraCheck(
+          {
+            story,
+            notes: nextNotes,
+            segments: working,
+            segmentIds: [segment.id],
+            images,
+            demoMode: engine === "demo",
+            defaultDuration: duration,
+          },
+          signal,
+        );
+      } catch (error) {
+        skipped += 1;
+        onStatus?.(`机位检测：${i + 1}/${targets.length} 检测失败，已跳过…`);
+        continue;
+      }
+      const issue = result.issues.find(
+        (item) => item.segmentId === segment.id,
+      );
+      working = reindexSegments(result.segments);
+      if (result.notes) nextNotes = result.notes;
+      const saveProgress = async () => {
+        try {
+          await persistSegments(working, nextNotes, story);
+          setSegments(working);
+          setNotes(nextNotes);
+        } catch (saveError) {
+          setError(`机位检测：片段 ${i + 1} 自动保存失败：${saveError.message}`);
+        }
+      };
+      if (!issue) {
+        onStatus?.(`机位检测：${i + 1}/${targets.length} 已通过，保存后继续…`);
+        await saveProgress();
+        continue;
+      }
+      if (issue.resolved === true) {
+        fixed += 1;
+        onStatus?.(`机位检测：${i + 1}/${targets.length} 已自动修复，继续下一段…`);
+      } else if (issue.error) {
+        skipped += 1;
+        onStatus?.(`机位检测：${i + 1}/${targets.length} 检测异常，已自动通过…`);
+      } else {
+        unresolved += 1;
+        onStatus?.(`机位检测：${i + 1}/${targets.length} 已自动应用修复，继续下一段…`);
+      }
+      await saveProgress();
+    }
+    return { segments: working, notes: nextNotes, fixed, unresolved, skipped };
+  };
+
+  const runCameraCheck = async () => {
+    if (!segments.length || cameraCheckingRef.current) return;
+    cameraCheckingRef.current = true;
+    setCameraChecking(true);
+    setError("");
+    setNotice("");
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 60 * 60 * 1000);
+    try {
+      const result = await runCameraFlow({
+        segments,
+        notes,
+        signal: controller.signal,
+        onStatus: (message) => setNotice(message),
+      });
+      setSegments(reindexSegments(result.segments));
+      if (result.notes !== notes) setNotes(result.notes);
+      playCompleteSound();
+      if (result.fixed + result.unresolved + result.skipped > 0) {
+        setNotice(
+          `机位检测完成：修复 ${result.fixed} 段，未通过 ${result.unresolved} 段${
+            result.skipped ? `，检测失败跳过 ${result.skipped} 段` : ""
+          }`,
+        );
+      } else {
+        setNotice("机位检测完成，未发现机位问题");
+      }
+      try {
+        await persistSegments(result.segments, result.notes);
+      } catch (saveError) {
+        setError(`机位检测完成，但自动保存失败：${saveError.message}`);
+      }
+    } catch (cameraError) {
+      setError(cameraError.message);
+    } finally {
+      clearTimeout(timeout);
+      cameraCheckingRef.current = false;
+      setCameraChecking(false);
+    }
+  };
+
+  const reattributeDialogue = async () => {
+    if (reattributing) return;
+    if (job && ["running", "queued", "segmenting", "generating"].includes(job.status)) {
+      setError("任务运行中，请先取消任务再重新校验台词归属");
+      return;
+    }
+    if (!job && !segments.length) {
+      setError("当前没有分段数据：先载入剧本并分段，或从任务列表选择历史任务");
+      return;
+    }
+    setReattributing(true);
+    setError("");
+    setNotice("");
+    try {
+      if (job) {
+        const result = await api.reattributeDialogues(job.id);
+        setNotice(`台词归属已重新校验：${result.attributed} 段完成归属`);
+        await refreshJob(job.id);
+      } else {
+        const result = await api.attributeStandaloneSegments(segments);
+        setSegments(result.segments || []);
+        setNotice(result.summary || "台词归属已重新校验");
+      }
+    } catch (error_) {
+      setError(error_.message);
+    } finally {
+      setReattributing(false);
+    }
+  };
+
+  const runSelfCheck = async () => {
+    if (!segments.length || selfCheckingRef.current) return;
+    selfCheckingRef.current = true;
+    setSelfChecking(true);
+    setError("");
+    setNotice("");
+    let currentSegments = segments;
+    let currentNotes = notes;
+    let currentStory = story;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 60 * 60 * 1000);
+    try {
+      await flushImageSaves();
+      const needsExpand = currentSegments.some(
+        (segment) =>
+          !segment.fitCheck ||
+          !segment.shots?.length ||
+          !segment.tailFramePrediction,
+      );
+      if (needsExpand) {
+        setNotice("一键自检：正在检测各段时长容量并拆分…");
+        const expanded = await api.expand({
+          story: currentStory,
+          notes: currentNotes,
+          segments: currentSegments,
+          images,
+          demoMode: engine === "demo",
+          defaultDuration: duration,
+          sequential: true,
+        }, controller.signal);
+        currentSegments = reindexSegments(expanded.segments);
+        setSegments(currentSegments);
+      }
+      const maxRounds = 3;
+      let round = 0;
+      let allClean = false;
+      let lastUnresolved = Infinity;
+      while (round < maxRounds) {
+        round += 1;
+        setNotice(`一键自检：第 ${round}/${maxRounds} 轮逻辑/机位检测…`);
+        const logicOutcome = await runLogicCheckFlow({
+          initialSegments: currentSegments,
+          initialNotes: currentNotes,
+          initialStory: currentStory,
+          signal: controller.signal,
+          onStatus: (message) =>
+            setNotice(`一键自检：第 ${round}/${maxRounds} 轮${message}`),
+        });
+        currentSegments = logicOutcome.segments;
+        currentNotes = logicOutcome.notes;
+        currentStory = logicOutcome.story || currentStory;
+        if (logicOutcome.stoppedByOriginal) {
+          await persistSegments(currentSegments, currentNotes, currentStory);
+          return;
+        }
+        const unresolved = logicOutcome.unresolved;
+        if (unresolved === 0) {
+          allClean = true;
+          break;
+        }
+        if (unresolved >= lastUnresolved) break;
+        lastUnresolved = unresolved;
+      }
+      await persistSegments(currentSegments, currentNotes, currentStory);
+      playCompleteSound();
+      setNotice(
+        allClean
+          ? "一键自检完成，全部通过"
+          : `一键自检完成，仍有 ${lastUnresolved === Infinity ? "若干" : lastUnresolved} 个问题未通过`,
+      );
+    } catch (selfError) {
+      if (selfError.name === "AbortError") {
+        setError("一键自检超过 60 分钟已自动停止，请分阶段运行或调整模型配置");
+        try {
+          await persistSegments(currentSegments, currentNotes, currentStory);
+        } catch (saveError) {
+          setError(`一键自检超时，自动保存失败：${saveError.message}`);
+        }
+      } else {
+        setError(selfError.message);
+      }
+    } finally {
+      clearTimeout(timeout);
+      selfCheckingRef.current = false;
+      setSelfChecking(false);
+    }
+  };
+
+  const addCamera = (index, shot) => {
+    if (!segments[index]) return;
+    const next = [...segments];
+    const current = next[index];
+    const shots = [...(current.shots || []), shot].sort(
+      (a, b) => timeToSeconds(a.startTime) - timeToSeconds(b.startTime),
+    );
+    next[index] = {
+      ...current,
+      shots,
+      manualCameras: true,
+      logicCheck: { passed: true, issues: "", fixedBy: null, error: false, originalFixes: [] },
+      cameraCheck: { passed: true, issues: "", fixedBy: null, error: false },
+    };
+    const reindexed = reindexSegments(next);
+    setSegments(reindexed);
+    persistSegments(reindexed).catch((saveError) => {
+      setError(`新增机位保存失败：${saveError.message}`);
+    });
+  };
+
+  const toggleCameraExempt = (index) => {
+    if (!segments[index]) return;
+    const next = [...segments];
+    next[index] = {
+      ...next[index],
+      manualCameras: !next[index].manualCameras,
+      logicCheck: { passed: true, issues: "", fixedBy: null, error: false, originalFixes: [] },
+      cameraCheck: { passed: true, issues: "", fixedBy: null, error: false },
+    };
+    const reindexed = reindexSegments(next);
+    setSegments(reindexed);
+    persistSegments(reindexed).catch((saveError) => {
+      setError(`机位免检保存失败：${saveError.message}`);
+    });
+  };
+
+  const updateSegmentDialogue = (index, rows, opts = {}) => {
+    if (!segments[index]) return;
+    const current = segments[index];
+    let patched;
+    if (opts.reset) {
+      patched = {
+        ...current,
+        dialogueManual: false,
+        dialogueDetails: [],
+        dialogueLines: Array.isArray(opts.fallbackLines) ? opts.fallbackLines : [],
+      };
+    } else {
+      const details = (rows || [])
+        .map((item) => {
+          const mode =
+            item?.mode === "inner" || item?.mode === "off" || item?.mode === "speech"
+            ? item.mode
+            : item?.voiceover === true
+              ? "off"
+              : "speech";
+          return {
+            text: String(item?.text || "").trim(),
+            speaker: String(item?.speaker || "").trim(),
+            mode,
+            voiceover: mode !== "speech",
+          };
+        })
+        .filter((item) => item.text);
+      patched = {
+        ...current,
+        dialogueDetails: details,
+        dialogueLines: details.map((item) =>
+          item.mode === "inner"
+            ? `（心声）${item.text}`
+            : item.voiceover
+              ? `（画外音）${item.text}`
+              : item.text,
+        ),
+        dialogueManual: true,
+      };
+    }
+    const next = [...segments];
+    next[index] = patched;
+    const reindexed = reindexSegments(next);
+    setSegments(reindexed);
+    persistSegments(reindexed).catch((saveError) => {
+      setError(`台词校准保存失败：${saveError.message}`);
+    });
+  };
+
+  const clearSegmentStatuses = async () => {
+    if (!segments.length) return;
+    const next = segments.map((segment) => ({
+      ...segment,
+      logicCheck: { passed: true, issues: "", fixedBy: null, error: false, originalFixes: [] },
+      cameraCheck: { passed: true, issues: "", fixedBy: null, error: false },
+    }));
+    setSegments(next);
+    setNotice("已清除所有逻辑/机位标记");
+    await persistSegments(next);
+  };
+
+  const reorderTimeline = async () => {
+    if (!segments.length) return;
+    const next = reindexSegments(segments);
+    setSegments(next);
+    setNotice("已按当前顺序重新生成连续时间轴");
+    await persistSegments(next);
+  };
+
+  const splitSegment = (index, mode) => {
+    if (generating || !segments[index]) return;
+    const segment = segments[index];
+    let next = [...segments];
+    if (mode === "shots") {
+      const shots = Array.isArray(segment.shots) ? segment.shots : [];
+      if (shots.length < 2) return;
+      const children = shots.map((shot, shotIndex) => {
+        const storyText = [
+          shot.cameraDesc,
+          shot.performance,
+          shot.dialogue,
+          shot.action,
+        ]
+          .filter(Boolean)
+          .join("\n");
+        return {
+          ...segment,
+          id: `${segment.id}-m${shotIndex + 1}`,
+          title: `${segment.title} · ${shot.camera || `机位${shotIndex + 1}`}`,
+          shots: [shot],
+          storyText: storyText || segment.storyText || "",
+          dialogueLines: shot.dialogue ? [shot.dialogue] : [],
+          durationSeconds: Number(segment.durationSeconds) || 10,
+          fitCheck: null,
+          needsReenrich: true,
+          logicCheck: { passed: true, issues: "", fixedBy: null, error: false, originalFixes: [] },
+          cameraCheck: { passed: true, issues: "", fixedBy: null, error: false },
+        };
+      });
+      next.splice(index, 1, ...children);
+    } else if (mode === "extend") {
+      next[index] = {
+        ...segment,
+        durationSeconds: Math.min(15, (Number(segment.durationSeconds) || 10) + 2),
+        fitCheck: null,
+        logicCheck: { passed: true, issues: "", fixedBy: null, error: false, originalFixes: [] },
+        cameraCheck: { passed: true, issues: "", fixedBy: null, error: false },
+      };
+    } else {
+      return;
+    }
+    const reindexed = reindexSegments(next);
+    setSegments(reindexed);
+    persistSegments(reindexed).catch((saveError) => {
+      setError(`手动拆分保存失败：${saveError.message}`);
+    });
+  };
+
+  const generatePrompt = async () => {
+    const segment =
+      segments[selectedIndex] || {
+        id: "manual",
+        title: "手动片段",
+        storyText: story,
+        summary: story.slice(0, 60),
+        mode: "",
+        durationSeconds: duration,
+        imageIds: [],
+        imageUsage: {},
+        needsLastFrame: false,
+      };
+    setError("");
+    try {
+      await flushImageSaves();
+      const result = await api.prompt({
+        story,
+        notes,
+        segment,
+        images,
+        demoMode: engine === "demo",
+        defaultDuration: duration,
+      });
+      setManualPrompt(result.finalPrompt || result.promptBody || "");
+      setManualPromptConstraintsLength(result.finalPrompt ? result.constraintsLength || 0 : 0);
+    } catch (promptError) {
+      setError(promptError.message);
+    }
+  };
+
+  const startAll = async ({
+    engine,
+    useLastFrame,
+    startIndex,
+    lastFramePath = null,
+    lastFrameFileUrl = null,
+    lastVideoPath = null,
+    lastVideoFileUrl = null,
+    pipeline = null,
+    useRefVideo = false,
+    singleSegment = false,
+    fullAuto = false,
+    initialSegments = null,
+    actionRefFile = null,
+  }) => {
+    setError("");
+    setManualPrompt("");
+    try {
+      await flushImageSaves();
+      const pipelineMode = pipeline || localStorage.getItem("workbench-pipeline") || "minimal";
+      const result = await api.createJob({
+        story,
+        notes,
+        segments:
+          initialSegments && initialSegments.length
+            ? initialSegments
+            : segments.length
+              ? segments
+              : undefined,
+        engine,
+        defaultDuration: duration,
+        useLastFrame,
+        startIndex,
+        images,
+        lastFramePath,
+        lastFrameFileUrl,
+        lastVideoPath,
+        lastVideoFileUrl,
+        pipeline: pipelineMode,
+        useRefVideo,
+        singleSegment,
+        fullAuto,
+      });
+      // 动作迁移模式：createJob 后立即上传原始参考视频
+      if (actionRefFile && pipelineMode === "actionMigrate") {
+        try {
+          await api.uploadActionRef(result.id, actionRefFile);
+        } catch (uploadErr) {
+          // 上传失败不阻断任务创建，但在任务事件里报警
+          console.error("[动作迁移] 上传原始参考视频失败:", uploadErr);
+        }
+      }
+      setJobId(result.id);
+      const nextJob = await api.getJob(result.id);
+      setJob(nextJob);
+      setJobs((prev) => [nextJob, ...prev.filter((item) => item.id !== nextJob.id)]);
+      setGenerating(true);
+    } catch (runError) {
+      setError(runError.message);
+    }
+  };
+
+  // 动作迁移独立入口：只传参考图 + 原始参考视频，后端自动切段、跳过所有 LLM 环节
+  const startActionMigration = async ({ engine, actionRefFile, defaultDuration = 10 }) => {
+    if (!actionRefFile) {
+      setError("请先选择原始参考视频");
+      return;
+    }
+    setError("");
+    setManualPrompt("");
+    try {
+      await flushImageSaves();
+      const imageIds = (images || []).map((img) => img.id);
+      const result = await api.startActionMigrate({
+        imageIds,
+        actionVideo: actionRefFile,
+        defaultDuration,
+        engine,
+      });
+      setJobId(result.id);
+      const nextJob = await api.getJob(result.id);
+      setJob(nextJob);
+      setJobs((prev) => [nextJob, ...prev.filter((item) => item.id !== nextJob.id)]);
+      setGenerating(true);
+    } catch (runError) {
+      setError(runError.message);
+    }
+  };
+
+  const startFrom = (index) => {
+    if (!segments.length) return;
+    const previousResult =
+      index > 0
+        ? job?.results?.find((result) => result.segmentIndex === index) ||
+          jobs
+            .flatMap((item) => (item.results || []).filter((result) => result.segmentIndex === index))
+            .find(Boolean) ||
+          null
+        : null;
+    startAll({
+      engine,
+      useLastFrame: true,
+      startIndex: index,
+      lastFramePath: previousResult?.lastFramePath || null,
+      lastFrameFileUrl: previousResult?.lastFrameUrl || null,
+      lastVideoPath: previousResult?.videoPath || null,
+      lastVideoFileUrl: previousResult?.videoUrl || null,
+    });
+  };
+
+  const handleHqExport = async (sourceJob) => {
+    if (!sourceJob?.id) return;
+    setError("");
+    setHqExporting(true);
+    try {
+      const result = await api.createHqJob(sourceJob.id);
+      setJobId(result.id);
+      const nextJob = await api.getJob(result.id);
+      setJob(nextJob);
+      setJobs((prev) => [nextJob, ...prev.filter((item) => item.id !== nextJob.id)]);
+      setGenerating(true);
+    } catch (hqError) {
+      setError(hqError.message);
+    } finally {
+      setHqExporting(false);
+    }
+  };
+
+  const handleDeleteJob = async (targetJob) => {
+    if (!targetJob?.id || deletingJobIds.includes(targetJob.id)) return;
+    const count = (targetJob.results || []).length;
+    const confirmed = window.confirm(
+      `删除任务 ${targetJob.id}？\n\n将删除：${count} 段视频与尾帧、提示词与复用数据、任务记录，以及导出目录中该任务的成片副本。\n\n此操作不可恢复。`,
+    );
+    if (!confirmed) return;
+    setError("");
+    setDeletingJobIds((prev) => [...prev, targetJob.id]);
+    try {
+      await api.deleteJob(targetJob.id, true);
+      setJobs((prev) => prev.filter((item) => item.id !== targetJob.id));
+      if (jobId === targetJob.id) {
+        setJobId(null);
+        setJob(null);
+      }
+    } catch (deleteError) {
+      setError(deleteError.message);
+    } finally {
+      setDeletingJobIds((prev) => prev.filter((id) => id !== targetJob.id));
+    }
+  };
+
+  const runSingleSegment = (index) => {
+    if (!segments[index]) return;
+    const previousResult =
+      index > 0
+        ? job?.results?.find((result) => result.segmentIndex === index) ||
+          jobs
+            .flatMap((item) => (item.results || []).filter((result) => result.segmentIndex === index))
+            .find(Boolean) ||
+          null
+        : null;
+    startAll({
+      engine,
+      useLastFrame: true,
+      startIndex: index,
+      lastFramePath: previousResult?.lastFramePath || null,
+      lastFrameFileUrl: previousResult?.lastFrameUrl || null,
+      lastVideoPath: previousResult?.videoPath || null,
+      lastVideoFileUrl: previousResult?.videoUrl || null,
+      singleSegment: true,
+    });
+  };
+
+  const cancelJob = async () => {
+    if (!jobId) return;
+    await api.cancelJob(jobId);
+    await refreshJob(jobId);
+  };
+
+  const generateImage = async ({
+    type,
+    prompt,
+    name,
+    inputImageId,
+    inputImagePath,
+    saveToImages = true,
+    kind,
+  }) => {
+    if (imageJobType) return;
+    setImageJobType(type);
+    setError("");
+    setNotice("");
+    try {
+      const result = await api.createImageJob({
+        type,
+        prompt,
+        inputImageId,
+        inputImagePath,
+        saveToImages,
+        label: name || type,
+        kind,
+      });
+      if (result.image) {
+        setImages(await api.listImages());
+        setNotice(`生图完成并已保存到参考图：${result.image.label}`);
+        playCompleteSound();
+        return result.image;
+      } else {
+        setNotice(`生图完成：${result.url}`);
+        playCompleteSound();
+        return true;
+      }
+    } catch (imageError) {
+      setError(imageError.message);
+      return false;
+    } finally {
+      setImageJobType(null);
+    }
+  };
+
+  const generateMissingAssets = async () => {
+    if (generatingMissing) return;
+    const missing = segments
+      .flatMap((segment) =>
+        (segment.imagePrompts || [])
+          .filter(
+            (item) =>
+              item.needsGeneration === true &&
+              (item.type === "character" || item.type === "scene"),
+          )
+          .map((item) => ({ ...item, segmentTitle: segment.title || "" })),
+      )
+      .filter((item) => !assetAvailable(item, images))
+      .filter(
+        (item, index, all) =>
+          all.findIndex(
+            (other) => other.type === item.type && other.name === item.name,
+          ) === index,
+      );
+    if (!missing.length) return;
+    setGeneratingMissing(true);
+    setError("");
+    setNotice("");
+    let failed = false;
+    const generatedById = new Map();
+    for (const item of missing) {
+      const image = await generateImage({
+        type: item.type,
+        prompt: item.prompt,
+        name: item.name,
+        saveToImages: true,
+        kind: item.type,
+      });
+      if (image === false || image == null) {
+        failed = true;
+        break;
+      }
+      if (image?.id) generatedById.set(`${item.type}:${item.name}`, image);
+    }
+    if (!failed) {
+      setNotice(
+        `缺失资产生成完成：${missing.map((item) => item.name).join("、")}`,
+      );
+      setSegments((prev) =>
+        prev.map((segment) => ({
+          ...segment,
+          imagePrompts: (segment.imagePrompts || []).map((prompt) => {
+            const generated = generatedById.get(`${prompt.type}:${prompt.name}`);
+            return generated
+              ? { ...prompt, needsGeneration: false, generatedAsset: generated }
+              : prompt;
+          }),
+        })),
+      );
+    }
+    setGeneratingMissing(false);
+  };
+
+  if (!settings) {
+    return (
+      <div className="boot-screen">
+        <Clapperboard size={30} />
+        <span>正在启动工作台…</span>
+      </div>
+    );
+  }
+
+  const generatedMediaCount = (jobs || []).reduce(
+    (total, entry) => total + (entry.results || []).length,
+    0,
+  );
+
+  return (
+    <div className="app-shell">
+      <header className="topbar">
+        <div className="brand">
+          <Clapperboard size={22} />
+          <div>
+            <h1>MiniMax H3 连续剧情工作台</h1>
+            <span>参考图不限 · 起始帧只用于首段 · 尾帧连续性参考</span>
+          </div>
+        </div>
+        <div className="topbar-status">
+          <span className="status-pill live" title="正片模式：草稿 + Sigma 精修双采样">
+            <Clapperboard size={13} />
+            正片模式
+          </span>
+          <button
+            className="status-pill topbar-pill-button"
+            title="调整每段视频时长"
+            onClick={() => setSettingsOpen(true)}
+          >
+            <Timer size={13} />
+            每段 {duration} 秒
+          </button>
+          <button
+            className={`status-pill topbar-pill-button ${audioAssetCount ? "ok" : "muted"}`}
+            title="角色音色库：为角色上传人声参考后由 AI 按台词选用，未上传时模型自动配音"
+            onClick={() => setSettingsOpen(true)}
+          >
+            <Mic size={13} />
+            {audioAssetCount ? `${audioAssetCount} 个角色音色` : "人声自动"}
+          </button>
+          <button className="topbar-settings" onClick={() => setSettingsOpen(true)}>
+            <Settings2 size={15} />
+            运行设置
+          </button>
+          <button className="topbar-settings" onClick={() => setScenePrevizOpen(true)}>
+            <Boxes size={15} />
+            3D 运镜预演
+          </button>
+          <span className={`status-pill ${engine === "demo" ? "demo" : "live"}`}>
+            <Radio size={13} />
+            {engine === "demo" ? "演示模式" : "真实工作流"}
+          </span>
+          <span
+            className={`status-pill ${status?.comfy?.ok ? "ok" : "muted"}`}
+            title={
+              parallelNodeCount && parallelScenesOn
+                ? `场景级并发已启用：主节点 + ${parallelNodeCount} 个附加节点同时渲染不同场景`
+                : "视频渲染节点状态"
+            }
+          >
+            <Cpu size={13} />
+            ComfyUI {status?.comfy?.ok ? "在线" : "待连接"}
+            {parallelNodeCount && parallelScenesOn ? ` · 并发×${parallelNodeCount + 1}` : ""}
+          </span>
+          <span className={`status-pill ${status?.llm?.ok || settings.app?.demoMode ? "ok" : "muted"}`}>
+            <Bot size={13} />
+            LLM {engine === "demo" ? "演示" : status?.llm?.ok ? "已配置" : "待配置"}
+          </span>
+        </div>
+      </header>
+
+      {error && (
+        <div className="error-banner">
+          <CircleAlert size={15} />
+          <span>{error}</span>
+          <button onClick={() => setError("")}>×</button>
+        </div>
+      )}
+
+      {notice && (
+        <div className="notice-banner">
+          <CheckCircle2 size={15} />
+          <span>{notice}</span>
+          <button onClick={() => setNotice("")}>×</button>
+        </div>
+      )}
+
+      <main
+        className={`workbench ${resizeMode ? "is-resizing" : ""} ${mediaPanelCollapsed ? "media-collapsed" : ""}`}
+        style={{
+          "--left-width": `${leftWidth}px`,
+          "--right-width": `${rightWidth}px`,
+          "--bottom-height": `${bottomHeight}px`,
+          "--center-top-height": `${centerTopHeight}px`,
+        }}
+      >
+        <ReferencePanel
+          images={images}
+          uploading={uploading}
+          onUpload={uploadFiles}
+          onUpdate={updateImage}
+          onDelete={deleteImage}
+          onRefresh={async () => setImages(await api.listImages())}
+        />
+        <div
+          className="resize-handle left-resize"
+          onMouseDown={(event) => startResize("left", event, () => leftWidth)}
+          title="拖动调整参考图宽度"
+        />
+        <div className="center-column">
+          <div
+            className="resize-handle center-resize"
+            onMouseDown={(event) => startResize("center", event, () => centerTopHeight)}
+            title="拖动调整剧情模块高度"
+          />
+          <StoryPanel
+            story={story}
+            notes={notes}
+            duration={duration}
+            inputMode={inputMode}
+            onInputModeChange={(mode) => {
+              setInputMode(mode);
+              localStorage.setItem("workbench-input-mode", mode);
+            }}
+            onStoryChange={setStory}
+            onNotesChange={setNotes}
+            onDurationChange={setDuration}
+            onGenerateSegments={generateSegments}
+            segmenting={segmenting}
+            onAuditScript={runScriptAudit}
+            auditing={auditingScript}
+            projects={projects}
+            activeProjectId={activeProjectId}
+            onSaveProject={saveCurrentProject}
+            onLoadProject={loadProject}
+            onDeleteProject={deleteCurrentProject}
+          />
+          <SegmentsPanel
+            segments={segments}
+            images={images}
+            selectedIndex={selectedIndex}
+            results={job?.results || []}
+            onRunFrom={startFrom}
+            onRunSingle={runSingleSegment}
+            generating={generating}
+            currentSegmentIndex={job?.currentSegmentIndex}
+            onExpandAll={expandAllSegments}
+            expanding={expanding}
+            onReenrich={reenrichSegments}
+            reenriching={reenriching}
+            onLogicCheck={runLogicCheck}
+            logicChecking={logicChecking}
+            onRepairFailed={repairFailedSegments}
+            onRepairSegment={repairSegment}
+            onClearStatuses={clearSegmentStatuses}
+            onReorderTimeline={reorderTimeline}
+            onSelfCheck={runSelfCheck}
+            selfChecking={selfChecking}
+            onAddCamera={addCamera}
+            onToggleCameraExempt={toggleCameraExempt}
+            failedCount={
+              segments.filter(
+                (segment) =>
+                  segment.logicCheck && segment.logicCheck.passed === false,
+              ).length
+            }
+            onGenerateImage={generateImage}
+            onGenerateMissing={generateMissingAssets}
+            generatingMissing={generatingMissing}
+            onSplitSegment={splitSegment}
+            imageJobType={imageJobType}
+            onUpdateDialogue={updateSegmentDialogue}
+            onReattribute={reattributeDialogue}
+            reattributing={reattributing}
+            jobId={jobId}
+          />
+        </div>
+        <div
+          className="resize-handle right-resize"
+          onMouseDown={(event) => startResize("right", event, () => rightWidth)}
+          title="拖动调整连续生成宽度"
+        />
+        <div className="right-column">
+          <RunPanel
+            job={job}
+            jobId={jobId}
+            jobs={jobs}
+            segments={segments}
+            story={story}
+            generating={generating}
+            engine={engine}
+            settings={settings}
+            onEngineChange={setEngine}
+            onStartAll={startAll}
+            onActionMigrate={startActionMigration}
+            onStartFrom={startFrom}
+            onCancel={cancelJob}
+            onPrompt={generatePrompt}
+            onHqExport={handleHqExport}
+            hqExporting={hqExporting}
+            manualPrompt={manualPrompt}
+            manualPromptConstraintsLength={manualPromptConstraintsLength}
+          />
+        </div>
+        {!mediaPanelCollapsed && (
+          <div
+            className="resize-handle bottom-resize"
+            onMouseDown={(event) => startResize("bottom", event, () => bottomHeight)}
+            title="拖动调整成片预览高度"
+          />
+        )}
+        {mediaPanelCollapsed ? (
+          <button
+            className="media-expand-tab"
+            title="展开已生成视频面板"
+            onClick={() => setMediaPanelCollapsed(false)}
+          >
+            <ChevronUp size={13} />
+            已生成视频{generatedMediaCount > 0 ? ` · ${generatedMediaCount} 段` : ""}
+          </button>
+        ) : (
+          <GeneratedMediaPanel
+            jobs={jobs}
+            currentJobId={jobId}
+            onToggleCollapse={() => setMediaPanelCollapsed(true)}
+            onRepairTailFrame={(result) =>
+              generateImage({
+                type: "tailFix",
+                name: `片段${result.segmentIndex}修复尾帧`,
+                inputImagePath: result.lastFramePath,
+                saveToImages: true,
+                kind: "lastFrame",
+              })
+            }
+            repairingTail={imageJobType === "tailFix"}
+            onDeleteJob={handleDeleteJob}
+            deletingJobIds={deletingJobIds}
+          />
+        )}
+      </main>
+      {scenePrevizOpen && (
+        <div className="modal-backdrop" onMouseDown={(event) => {
+          if (event.target === event.currentTarget) setScenePrevizOpen(false);
+        }}>
+          <ScenePrevizPanel onClose={() => setScenePrevizOpen(false)} />
+        </div>
+      )}
+      {settingsOpen && (
+        <div className="modal-backdrop" onMouseDown={(event) => {
+          if (event.target === event.currentTarget) setSettingsOpen(false);
+        }}>
+          <div className="settings-modal">
+            <div className="settings-modal-head">
+              <div className="settings-modal-title">
+                <Settings2 size={16} />
+                <strong>运行设置</strong>
+              </div>
+              <button className="icon-button" title="关闭设置" onClick={() => setSettingsOpen(false)}>
+                <X size={16} />
+              </button>
+            </div>
+            <SettingsPanel
+              settings={settings}
+              status={status}
+              onSave={saveSettings}
+              onCheck={checkStatus}
+              saving={saving}
+            />
+          </div>
+          </div>
+        )}
+      {scriptIssue && !storyEditOpen && (
+        <div
+          className="modal-backdrop"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setScriptIssue(null);
+          }}
+        >
+          <div className="settings-modal">
+            <div className="settings-modal-head">
+              <div className="settings-modal-title">
+                <CircleAlert size={16} />
+                <strong>原文可能存在问题</strong>
+              </div>
+              <button className="icon-button" title="忽略" onClick={() => setScriptIssue(null)}>
+                <X size={16} />
+              </button>
+            </div>
+            <div className="settings-modal-body">
+              <p>
+                在“{scriptIssue.source}”中检测到可能的原文逻辑问题，是否打开原文修改？
+              </p>
+              <ul className="issue-list">
+                {scriptIssue.issues.map((issue, index) => (
+                  <li key={`${issue.title}-${index}`}>
+                    <strong>{issue.title}</strong>
+                    <span>{issue.reason}</span>
+                  </li>
+                ))}
+              </ul>
+              <div className="settings-actions">
+                <button
+                  className="primary-button"
+                  onClick={() => {
+                    setStoryDraft(story);
+                    setStoryEditOpen(true);
+                  }}
+                >
+                  修改原文
+                </button>
+                <button className="secondary-button" onClick={() => setScriptIssue(null)}>
+                  忽略
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+      {originalFixModal && (
+        <OriginalFixModal
+          items={originalFixModal.items}
+          onApply={applyOriginalFixes}
+          onClose={() => setOriginalFixModal(null)}
+        />
+      )}
+      {cameraProposal && (
+        <CameraRepairModal
+          proposal={cameraProposal}
+          onApply={applyCameraProposal}
+          onReject={rejectCameraProposal}
+        />
+      )}
+      {scriptAuditResult && (
+        <ScriptAuditModal
+          result={scriptAuditResult}
+          onNext={nextAuditRound}
+          onClose={() => setScriptAuditResult(null)}
+        />
+      )}
+      {(job?.awaitingPositionConfirms?.length || job?.awaitingPositionConfirm) && (
+        <PositionConfirmModal
+          job={job}
+          images={images}
+          onDone={(nextImages) => {
+            if (Array.isArray(nextImages)) setImages(nextImages);
+            refreshJob(job.id);
+          }}
+        />
+      )}
+      {job?.awaitingWhiteMembraneConfirms?.length > 0 && (
+        <WhiteMembraneConfirmModal
+          job={job}
+          onDone={() => refreshJob(job.id)}
+        />
+      )}
+      <AutoPreviewRunner jobId={jobId} job={job} generating={generating} images={images} />
+      {storyEditOpen && (
+        <div
+          className="modal-backdrop"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setStoryEditOpen(false);
+          }}
+        >
+          <div className="settings-modal">
+            <div className="settings-modal-head">
+              <div className="settings-modal-title">
+                <CircleAlert size={16} />
+                <strong>修改原文</strong>
+              </div>
+              <button className="icon-button" title="取消" onClick={() => setStoryEditOpen(false)}>
+                <X size={16} />
+              </button>
+            </div>
+            <div className="settings-modal-body">
+              <textarea
+                className="story-input"
+                value={storyDraft}
+                onChange={(event) => setStoryDraft(event.target.value)}
+              />
+              <div className="settings-actions">
+                <button
+                  className="primary-button"
+                  onClick={() => {
+                    setStory(storyDraft);
+                    setStoryEditOpen(false);
+                    setScriptIssue(null);
+                    setNotice("原文已修改，请重新分段");
+                  }}
+                >
+                  保存修改
+                </button>
+                <button className="secondary-button" onClick={() => setStoryEditOpen(false)}>
+                  取消
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+      </div>
+  );
+}

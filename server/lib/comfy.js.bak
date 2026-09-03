@@ -1,0 +1,196 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import crypto from "node:crypto";
+import { createNeutralPng } from "./png.js";
+
+const MEDIA_EXTENSIONS = [".mp4", ".webm", ".mov", ".mkv", ".gif"];
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function collectOutputFiles(outputs) {
+  const files = [];
+  for (const [nodeId, value] of Object.entries(outputs || {})) {
+    const entries = [];
+    if (Array.isArray(value)) entries.push(...value);
+    if (value && typeof value === "object") {
+      for (const key of ["images", "gifs", "videos", "audio", "files"]) {
+        if (Array.isArray(value[key])) entries.push(...value[key]);
+      }
+      if (value.ui && typeof value.ui === "object") {
+        for (const key of ["images", "gifs", "videos", "audio", "files"]) {
+          if (Array.isArray(value.ui[key])) entries.push(...value.ui[key]);
+        }
+      }
+    }
+    for (const entry of entries) {
+      if (entry && entry.filename) {
+        files.push({ nodeId, ...entry });
+      }
+    }
+  }
+  return files;
+}
+
+function mimeFor(filename) {
+  const ext = path.extname(filename).toLowerCase();
+  if (ext === ".mp4") return "video/mp4";
+  if (ext === ".webm") return "video/webm";
+  if (ext === ".mov") return "video/quicktime";
+  if (ext === ".png") return "image/png";
+  if (ext === ".jpg" || ext === ".jpeg") return "image/jpeg";
+  if (ext === ".webp") return "image/webp";
+  if (ext === ".gif") return "image/gif";
+  return "application/octet-stream";
+}
+
+export class ComfyClient {
+  constructor(baseUrl) {
+    this.baseUrl = String(baseUrl || "http://127.0.0.1:8188").replace(/\/+$/, "");
+    this.clientId = crypto.randomUUID();
+  }
+
+  async requestJson(url, options = {}) {
+    const response = await fetch(url, options);
+    if (!response.ok) {
+      const detail = await response.text();
+      throw new Error(`ComfyUI 请求失败（${response.status}）：${detail.slice(0, 600)}`);
+    }
+    return response.json();
+  }
+
+  async status() {
+    try {
+      const stats = await this.requestJson(`${this.baseUrl}/system_stats`);
+      return { ok: true, stats };
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
+  }
+
+  async uploadImage(filePath, filename) {
+    const buffer = await fs.readFile(filePath);
+    const form = new FormData();
+    form.append("image", new Blob([buffer], { type: mimeFor(filename) }), filename);
+    const response = await fetch(`${this.baseUrl}/upload/image?overwrite=true&type=input`, {
+      method: "POST",
+      body: form,
+    });
+    if (!response.ok) {
+      const detail = await response.text();
+      throw new Error(`图片上传失败（${response.status}）：${detail.slice(0, 400)}`);
+    }
+    const payload = await response.json();
+    return {
+      filename: payload.name,
+      subfolder: payload.subfolder || "",
+      type: payload.type || "input",
+    };
+  }
+
+  async uploadBlankPng(filename = `blank_${crypto.randomUUID().slice(0, 8)}.png`) {
+    const tempPath = path.join(process.cwd(), "data", `.blank_${crypto.randomUUID().slice(0, 8)}.png`);
+    await fs.writeFile(tempPath, createNeutralPng());
+    try {
+      return await this.uploadImage(tempPath, filename);
+    } finally {
+      await fs.unlink(tempPath).catch(() => {});
+    }
+  }
+
+  async submit(workflow) {
+    const payload = await this.requestJson(`${this.baseUrl}/prompt`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: workflow, client_id: this.clientId }),
+    });
+    const errors = payload.node_errors || {};
+    if (Object.keys(errors).length) {
+      const detail = Object.entries(errors)
+        .map(([nodeId, error]) => `${nodeId}: ${JSON.stringify(error)}`)
+        .join("；");
+      throw new Error(`ComfyUI 节点错误：${detail}`);
+    }
+    if (!payload.prompt_id) throw new Error("ComfyUI 没有返回 prompt_id");
+    return payload.prompt_id;
+  }
+
+  async waitForHistory(promptId, { signal, onProgress, timeoutMs = 30 * 60 * 1000 } = {}) {
+    const startedAt = Date.now();
+    while (!signal?.aborted) {
+      const history = await this.requestJson(`${this.baseUrl}/history/${promptId}`);
+      const entry = history[promptId];
+      if (entry) {
+        const status = entry.status || {};
+        const messages = Array.isArray(status.messages) ? status.messages : [];
+        const last = messages[messages.length - 1];
+        if (Array.isArray(last) && last[0] === "progress" && typeof onProgress === "function") {
+          onProgress({ value: last[1], max: last[2] });
+        }
+        if (status.status === "error") {
+          const message = messages.find((item) => Array.isArray(item) && item[0] === "execution_error");
+          throw new Error(`ComfyUI 执行失败：${JSON.stringify(message || status).slice(0, 800)}`);
+        }
+        if (status.completed || status.status === "success") return entry;
+      }
+      if (Date.now() - startedAt > timeoutMs) {
+        throw new Error("ComfyUI 生成超时");
+      }
+      await sleep(1200);
+    }
+    throw new Error("生成已取消");
+  }
+
+  findVideo(outputs) {
+    const files = collectOutputFiles(outputs);
+    const video = files.find((file) => MEDIA_EXTENSIONS.includes(path.extname(file.filename).toLowerCase()));
+    return video || null;
+  }
+
+  findLastFrame(outputs) {
+    const files = collectOutputFiles(outputs);
+    const fromSaveNode = files.find((file) => file.nodeId === "165" && /\.(png|jpg|jpeg|webp)$/i.test(file.filename));
+    return fromSaveNode || files.find((file) => /\.(png|jpg|jpeg|webp)$/i.test(file.filename)) || null;
+  }
+
+  findImages(outputs) {
+    return collectOutputFiles(outputs).filter((file) =>
+      /\.(png|jpg|jpeg|webp)$/i.test(file.filename || ""),
+    );
+  }
+
+  async freeMemory() {
+    try {
+      const response = await fetch(`${this.baseUrl}/free`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ unload_models: true, free_memory: true }),
+      });
+      return response.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  viewUrl(file) {
+    const params = new URLSearchParams({
+      filename: file.filename,
+      type: file.type || "output",
+    });
+    if (file.subfolder) params.set("subfolder", file.subfolder);
+    return `${this.baseUrl}/view?${params.toString()}`;
+  }
+
+  async downloadFile(file, destination) {
+    const response = await fetch(this.viewUrl(file));
+    if (!response.ok) {
+      const detail = await response.text();
+      throw new Error(`下载输出文件失败（${response.status}）：${detail.slice(0, 400)}`);
+    }
+    const buffer = Buffer.from(await response.arrayBuffer());
+    await fs.mkdir(path.dirname(destination), { recursive: true });
+    await fs.writeFile(destination, buffer);
+    return destination;
+  }
+}

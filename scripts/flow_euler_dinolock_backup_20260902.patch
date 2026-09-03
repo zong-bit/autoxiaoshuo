@@ -1,0 +1,180 @@
+diff --git a/trellis2/pipelines/samplers/flow_euler.py b/trellis2/pipelines/samplers/flow_euler.py
+index 22d8fbf..10fc6b4 100644
+--- a/trellis2/pipelines/samplers/flow_euler.py
++++ b/trellis2/pipelines/samplers/flow_euler.py
+@@ -145,6 +145,153 @@ class DinoLockMixin:
+         blend = 0.5 * (1.0 - np.cos(np.pi * progress))
+         return float(foundation_cap + (base_strength - foundation_cap) * blend)
+ 
++    # ------------------------------------------------------------------ #
++    #  Multi-view DINO lock                                              #
++    # ------------------------------------------------------------------ #
++
++    def _multiview_velocity(self, model, x_t, t, conds, views, front_axis, blend_temperature, **kwargs):
++        """Per-view model inference blended by voxel-space view weights.
++
++        Mirrors FlowEulerMultiViewSampler.sample_once so the DINO lock keeps
++        the author's multi-view conditioning semantics.
++        """
++        is_sparse = hasattr(x_t, 'coords')
++        if is_sparse:
++            weights = self._compute_view_weights_sparse(x_t.coords, views, front_axis, blend_temperature)
++        else:
++            weights = self._compute_view_weights_dense(x_t.shape, x_t.device, views, front_axis, blend_temperature)
++
++        pred_v_accum = 0
++        for i, view in enumerate(views):
++            c = conds[view]
++            if isinstance(c, dict) and 'cond' in c and 'neg_cond' in c:
++                pred_v_view = self._inference_model(model, x_t, t, cond=c['cond'], neg_cond=c['neg_cond'], **kwargs)
++            else:
++                pred_v_view = self._inference_model(model, x_t, t, cond=c, **kwargs)
++
++            if is_sparse:
++                w = weights[:, i].unsqueeze(1)
++                v_feats = pred_v_view.feats if hasattr(pred_v_view, 'feats') else pred_v_view
++                pred_v_accum = pred_v_accum + v_feats * w
++            else:
++                w = weights[i].unsqueeze(0).unsqueeze(0)
++                pred_v_accum = pred_v_accum + pred_v_view * w
++
++        if is_sparse:
++            return x_t.replace(feats=pred_v_accum)
++        return pred_v_accum
++
++    def _dino_lock_step_multiview(self, model, x_t, t, t_prev, conds, views, front_axis, blend_temperature,
++                                   lock_strength, step_idx, total_steps,
++                                   substeps=1, v_ema=None, ema_alpha=0.85, verbose=True, **kwargs):
++        """One multi-view step with DINO lock + velocity EMA smoothing (mirrors _dino_lock_step)."""
++        guided_v = self._multiview_velocity(model, x_t, t, conds, views, front_axis, blend_temperature, **kwargs)
++        pos_kw = dict(kwargs)
++        pos_kw["guidance_strength"] = 1.0
++        pos_v = self._multiview_velocity(model, x_t, t, conds, views, front_axis, blend_temperature, **pos_kw)
++
++        stats = self._alignment_stats(guided_v, pos_v)
++
++        if verbose:
++            phase = "FOUND" if lock_strength >= 0.9 else ("RAMP" if step_idx >= int(total_steps * 0.4) and step_idx < int(total_steps * 0.7) else "GUARD")
++            sub_tag = f" x{substeps}" if substeps > 1 else ""
++            ema_tag = " +ema" if v_ema is not None else ""
++            print(f"  [DinoLockMV {step_idx+1:>3}/{total_steps}] ({'+'.join(views)}) "
++                  f"cos={stats['cos_sim']:+.4f}  "
++                  f"angle={stats['angle_deg']:5.1f}\u00b0  "
++                  f"perp={stats['perp_ratio']:.3f}  "
++                  f"drift={stats['drift']:.4f}  "
++                  f"lock={lock_strength:.3f} ({phase}{sub_tag}{ema_tag})")
++
++        if lock_strength <= 0.0:
++            pred_v = guided_v
++        else:
++            pred_v = self._dino_project(guided_v, pos_v, lock_strength)
++
++        if v_ema is not None:
++            pred_v = ema_alpha * pred_v + (1.0 - ema_alpha) * v_ema
++        new_v_ema = pred_v
++
++        if substeps > 1 and lock_strength >= 0.9:
++            dt_total = t - t_prev
++            dt_sub = dt_total / substeps
++            current = x_t
++            t_cur = t
++            for _s in range(substeps):
++                v_sub = self._multiview_velocity(model, current, t_cur, conds, views, front_axis, blend_temperature, **kwargs)
++                current = current - dt_sub * v_sub
++                t_cur = t_cur - dt_sub
++            pred_x_prev = current
++        else:
++            pred_x_prev = x_t - (t - t_prev) * pred_v
++
++        pred_x_0, _ = self._v_to_xstart_eps(x_t=x_t, t=t, v=pred_v)
++        return edict({"pred_x_prev": pred_x_prev, "pred_x_0": pred_x_0,
++                       "stats": stats, "lock_strength": lock_strength,
++                       "v_ema": new_v_ema})
++
++    @torch.no_grad()
++    def _dino_lock_sample_multiview(self, model, noise,
++                                     conds, views, front_axis, blend_temperature,
++                                     steps, rescale_t, verbose, tqdm_desc,
++                                     guidance_strength, guidance_interval,
++                                     dino_lock, dino_substeps, dino_foundation_cap, **kwargs):
++        """DINO-locked sampling for the multi-view path (per-view conds in ``conds``).
++
++        The pipeline passes dino_lock/dino_substeps/dino_foundation_cap for
++        multi-view runs and the official example workflow sets dino_lock=1;
++        without this override those parameters were silently dropped.
++        """
++        if verbose:
++            print(f"\n{'='*72}")
++            print(f"  DINO Foundation (MultiView {'+'.join(views)})  |  guardrail={dino_lock:.2f}  |  steps={steps}")
++            print(f"  Schedule: 0-40% DINO@{dino_foundation_cap:.2f} (shape), 40-70% ramp→{dino_lock:.2f}, 70-100% guardrail")
++            print(f"  Mode: foundation-first + velocity EMA smoothing")
++            if dino_substeps > 1:
++                print(f"  Substeps: {dino_substeps}x during foundation phase")
++            print(f"{'='*72}")
++
++        sample = noise
++        t_seq = np.linspace(1, 0, steps + 1)
++        t_seq = rescale_t * t_seq / (1 + (rescale_t - 1) * t_seq)
++        t_seq = t_seq.tolist()
++        t_pairs = [(t_seq[i], t_seq[i + 1]) for i in range(steps)]
++
++        merged_kwargs = dict(kwargs)
++        merged_kwargs["guidance_strength"] = guidance_strength
++        merged_kwargs["guidance_interval"] = guidance_interval
++
++        all_stats = []
++        v_ema = None
++        ret = edict({"samples": None, "pred_x_t": [], "pred_x_0": []})
++        for i, (t, t_prev) in enumerate(tqdm(t_pairs, desc=tqdm_desc)):
++            s = self._compute_lock_strength(i, steps, dino_lock, dino_foundation_cap)
++            n_sub = dino_substeps if (s >= 0.9 and dino_substeps > 1) else 1
++            out = self._dino_lock_step_multiview(model, sample, t, t_prev, conds, views,
++                                                  front_axis, blend_temperature,
++                                                  lock_strength=s,
++                                                  step_idx=i, total_steps=steps,
++                                                  substeps=n_sub,
++                                                  v_ema=v_ema,
++                                                  verbose=verbose,
++                                                  **merged_kwargs)
++            sample = out.pred_x_prev
++            v_ema = out.v_ema
++            ret.pred_x_t.append(out.pred_x_prev)
++            ret.pred_x_0.append(out.pred_x_0)
++            all_stats.append(out.stats)
++
++        if verbose and all_stats:
++            avg_cos = np.mean([s["cos_sim"] for s in all_stats])
++            avg_drift = np.mean([s["drift"] for s in all_stats])
++            print(f"\n{'─'*72}")
++            print(f"  DINO Foundation (MultiView) Summary")
++            print(f"  avg cos_sim={avg_cos:+.4f}  avg drift={avg_drift:.4f}")
++            print(f"{'─'*72}\n")
++
++        ret.samples = sample
++        return ret
++
+     # ------------------------------------------------------------------ #
+     #  sample() override                                                  #
+     # ------------------------------------------------------------------ #
+@@ -175,6 +322,21 @@ class DinoLockMixin:
+ 
+         # Multiview path: cond/neg_cond not provided (per-view conds are in kwargs)
+         if cond is None:
++            if dino_lock > 0.0 and isinstance(kwargs.get('conds'), dict) and kwargs.get('views'):
++                return self._dino_lock_sample_multiview(
++                    model, noise,
++                    conds=kwargs.pop('conds'),
++                    views=kwargs.pop('views'),
++                    front_axis=kwargs.pop('front_axis', 'z'),
++                    blend_temperature=kwargs.pop('blend_temperature', 2.0),
++                    steps=steps, rescale_t=rescale_t, verbose=verbose,
++                    tqdm_desc=tqdm_desc,
++                    guidance_strength=guidance_strength,
++                    guidance_interval=guidance_interval,
++                    dino_lock=dino_lock, dino_substeps=dino_substeps,
++                    dino_foundation_cap=dino_foundation_cap,
++                    **kwargs
++                )
+             return super().sample(model, noise,
+                                   steps=steps, rescale_t=rescale_t, verbose=verbose,
+                                   tqdm_desc=tqdm_desc,
