@@ -1,14 +1,14 @@
 // WorldMirror V2 多视图场景重建
 // 从视频抽帧，通过 ComfyUI API 调用 VNCCS_WorldMirrorV2_3D 节点
-// 用法: node run-worldmirror.mjs <视频或图片目录> <输出目录> [帧数] [target_size]
+// 用法: node run-worldmirror.mjs <视频或图片目录> <输出目录> [帧数=6] [target_size=518] [splat_upsample_mode=none]
 import path from "node:path";
 import fs from "node:fs/promises";
 import { execSync } from "node:child_process";
 import { ComfyClient } from "../server/lib/comfy.js";
 
-const [inputPath, outDir, frameCountStr = "6", targetSizeStr = "518"] = process.argv.slice(2);
+const [inputPath, outDir, frameCountStr = "6", targetSizeStr = "518", upsampleMode = "none"] = process.argv.slice(2);
 if (!inputPath || !outDir) {
-  console.error("用法: node run-worldmirror.mjs <视频|图片目录> <输出目录> [帧数=6] [target_size=518]");
+  console.error("用法: node run-worldmirror.mjs <视频|图片目录> <输出目录> [帧数=6] [target_size=518] [splat_upsample_mode=none|depth_backproject]");
   process.exit(1);
 }
 
@@ -18,7 +18,8 @@ const FFMPEG = "W:/server/bin/ffmpeg.exe";
 
 await fs.mkdir(outDir, { recursive: true });
 
-const BASE_URL = "http://127.0.0.1:8188";
+// WorldMirror 已迁往微软建模环境 8288（H3 的 8188 不做重建）；可用 WORLDMIRROR_COMFY_URL 覆盖
+const BASE_URL = process.env.WORLDMIRROR_COMFY_URL || "http://127.0.0.1:8288";
 const client = new ComfyClient(BASE_URL);
 
 // 1. 准备输入图像
@@ -67,8 +68,9 @@ if (imageFiles.length === 0) {
 // 2. 上传所有图片到 ComfyUI
 console.log(`[WorldMirror] 上传 ${imageFiles.length} 张图片...`);
 const uploadedNames = [];
+const uploadStamp = Date.now(); // 唯一前缀，避免 ComfyUI 按文件名缓存导致假执行
 for (const f of imageFiles) {
-  const name = `wm_${path.basename(f)}`;
+  const name = `wm_${uploadStamp}_${path.basename(f)}`;
   await client.uploadImage(f, name);
   uploadedNames.push(name);
 }
@@ -123,19 +125,34 @@ workflow[modelNode] = {
 
 // WorldMirror V2 3D 重建（Advanced节点：low_vram_mode会强制depth_only关掉GS，故手动配低显存参数）
 const reconNode = String(nodeId++);
+const reconInputs = {
+  model: [modelNode, 0],
+  images: imagesInput,
+  use_gsplat: true, // 输出3DGS splats
+  target_size: targetSize,
+  low_vram_mode: false, // 不能开！开了会强制depth_only关掉GS
+  head_frame_chunk_size: 1, // 手动套用低显存配置
+  head_compute_mode: "depth+gs", // 跳过normal/point，保留GS
+  gs_param_chunk_size: 1,
+  transformer_mlp_chunk_size: 8192,
+};
+if (upsampleMode === "depth_backproject") {
+  reconInputs.splat_upsample_mode = "depth_backproject";
+  reconInputs.splat_upsample_size = 1022;
+  reconInputs.splat_upsample_depth_source = "gs_depth";
+  reconInputs.splat_upsample_scale = 0.003;
+  reconInputs.splat_upsample_scale_mode = "depth_adaptive";
+  reconInputs.splat_upsample_depth_scale_strength = 1.0;
+  reconInputs.splat_upsample_depth_scale_max = 3.0;
+  reconInputs.splat_upsample_opacity = 0.9;
+  reconInputs.splat_upsample_voxel_prune = true;
+  reconInputs.splat_upsample_voxel_size = 0.0015;
+  reconInputs.splat_upsample_max_points = 9000000;
+  reconInputs.splat_upsample_cap_far_bias = 1.75;
+}
 workflow[reconNode] = {
   class_type: "VNCCS_WorldMirrorV2_3D_Advanced",
-  inputs: {
-    model: [modelNode, 0],
-    images: imagesInput,
-    use_gsplat: true, // 输出3DGS splats
-    target_size: targetSize,
-    low_vram_mode: false, // 不能开！开了会强制depth_only关掉GS
-    head_frame_chunk_size: 1, // 手动套用低显存配置
-    head_compute_mode: "depth+gs", // 跳过normal/point，保留GS
-    gs_param_chunk_size: 1,
-    transformer_mlp_chunk_size: 8192,
-  },
+  inputs: reconInputs,
 };
 
 // 保存 PLY（点云）

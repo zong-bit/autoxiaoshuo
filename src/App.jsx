@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Clapperboard, Radio, Bot, Cpu, CircleAlert, CheckCircle2, Settings2, X, Timer, Mic, ChevronUp } from "lucide-react";
 import { api } from "./api.js";
 import { assetAvailable } from "./lib/assets.js";
+import { apiUrl, mediaUrl, getAdminKey, setServerBase, getServerBase } from "./lib/url.js";
 import ReferencePanel from "./components/ReferencePanel.jsx";
 import StoryPanel from "./components/StoryPanel.jsx";
 import SegmentsPanel from "./components/SegmentsPanel.jsx";
@@ -15,11 +16,30 @@ import ScriptAuditModal from "./components/ScriptAuditModal.jsx";
 import PositionConfirmModal from "./components/PositionConfirmModal.jsx";
 import WhiteMembraneConfirmModal from "./components/WhiteMembraneConfirmModal.jsx";
 import ScenePrevizPanel from "./components/ScenePrevizPanel.jsx";
+import RoomModelPanel from "./components/RoomModelPanel.jsx";
+import CharacterRigPanel from "./components/CharacterRigPanel.jsx";
+import AgentPanel from "./components/AgentPanel.jsx";
 import { Boxes } from "lucide-react";
 
 const RUNNING_STATUS = new Set(["queued", "running", "segmenting", "generating"]);
+// 前端构建版本：每次重新 vite build 都更新此值，顶栏徽章用于确认浏览器是否已加载最新产物
+const BUILD_VERSION = "2026-09-07 02:51";
 
 let soundContext = null;
+
+function beep(context, startAt, frequency, duration, volume) {
+  const oscillator = context.createOscillator();
+  const gain = context.createGain();
+  oscillator.type = "sine";
+  oscillator.frequency.setValueAtTime(frequency, startAt);
+  gain.gain.setValueAtTime(0.0001, startAt);
+  gain.gain.exponentialRampToValueAtTime(volume, startAt + 0.02);
+  gain.gain.exponentialRampToValueAtTime(0.0001, startAt + duration);
+  oscillator.connect(gain);
+  gain.connect(context.destination);
+  oscillator.start(startAt);
+  oscillator.stop(startAt + duration + 0.05);
+}
 
 function playCompleteSound() {
   try {
@@ -40,6 +60,23 @@ function playCompleteSound() {
     gain.connect(context.destination);
     oscillator.start(now);
     oscillator.stop(now + 0.45);
+  } catch {
+    // Sound is optional.
+  }
+}
+
+// 总控判定无解：任务停止时播放警报音（三声急促警报）
+function playAlarmSound() {
+  try {
+    soundContext =
+      soundContext ||
+      new (window.AudioContext || window.webkitAudioContext)();
+    const context = soundContext;
+    const now = context.currentTime;
+    beep(context, now, 660, 0.22, 0.3);
+    beep(context, now + 0.3, 660, 0.22, 0.3);
+    beep(context, now + 0.6, 660, 0.22, 0.3);
+    beep(context, now + 0.95, 440, 0.5, 0.28);
   } catch {
     // Sound is optional.
   }
@@ -97,6 +134,8 @@ export default function App() {
   const [duration, setDuration] = useState(10);
   const [segments, setSegments] = useState([]);
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [segmentPrompts, setSegmentPrompts] = useState({});
+  const [regeneratingIndex, setRegeneratingIndex] = useState(null);
   const [segmenting, setSegmenting] = useState(false);
   const [expanding, setExpanding] = useState(false);
   const [reenriching, setReenriching] = useState(false);
@@ -139,6 +178,12 @@ export default function App() {
   const selfCheckingRef = useRef(false);
   const cameraProposalResolver = useRef(null);
   const auditingScriptRef = useRef(false);
+  // 分段解析/剧本预审/时长检测/逻辑机位检测 的取消控制器（供停止按钮 abort 当前请求）
+  const segmentCtrlRef = useRef(null);
+  const auditCtrlRef = useRef(null);
+  const expandCtrlRef = useRef(null);
+  const logicCheckCtrlRef = useRef(null);
+  const logicCheckManualAbortRef = useRef(false);
   const [leftWidth, setLeftWidth] = useState(() => {
     const saved = Number(localStorage.getItem("workbench-left-width"));
     return saved >= 300 && saved <= 620 ? saved : 420;
@@ -166,6 +211,13 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [audioAssetCount, setAudioAssetCount] = useState(0);
   const [scenePrevizOpen, setScenePrevizOpen] = useState(false);
+  const [roomModelOpen, setRoomModelOpen] = useState(false);
+  const [charRigOpen, setCharRigOpen] = useState(false);
+  const [agentOpen, setAgentOpen] = useState(false);
+  // 操作模式判定：本机填了管理密钥＝操作模式；否则浏览模式（只读）。
+  const isOperator = Boolean(getAdminKey());
+  // Tauri 首次启动：后端地址输入（本地默认 127.0.0.1:8787，远端填 Tailscale 地址）
+  const [bootServer, setBootServer] = useState(() => getServerBase());
 
   useEffect(() => {
     const refresh = () => {
@@ -250,7 +302,7 @@ export default function App() {
 
   useEffect(() => {
     if (!jobId) return undefined;
-    const source = new EventSource(`/api/jobs/${jobId}/events`);
+    const source = new EventSource(apiUrl(`/api/jobs/${jobId}/events`));
     source.addEventListener("snapshot", (event) => {
       const payload = JSON.parse(event.data);
       if (
@@ -278,7 +330,16 @@ export default function App() {
           .catch(() => {});
       }
     });
-    source.addEventListener("message", () => {
+    source.addEventListener("message", (event) => {
+      // 总控判定无解 → 播放警报音提醒
+      try {
+        const payload = JSON.parse(event.data);
+        if (payload.type === "event" && payload.event?.type === "agent_unsolved" && payload.event?.data?.alarm) {
+          playAlarmSound();
+        }
+      } catch {
+        // Ignore malformed events.
+      }
       clearTimeout(refreshTimer.current);
       refreshTimer.current = setTimeout(() => refreshJob(jobId), 120);
     });
@@ -467,13 +528,18 @@ export default function App() {
     setAuditingScript(true);
     setError("");
     setNotice("");
+    const controller = new AbortController();
+    auditCtrlRef.current = controller;
     try {
-      const result = await api.scriptAudit({
-        story,
-        notes,
-        images,
-        demoMode: engine === "demo",
-      });
+      const result = await api.scriptAudit(
+        {
+          story,
+          notes,
+          images,
+          demoMode: engine === "demo",
+        },
+        controller.signal,
+      );
       if (result.story) setStory(result.story);
       if (result.notes !== undefined) setNotes(result.notes);
       const nextSegments = segments.map((segment) => {
@@ -508,10 +574,15 @@ export default function App() {
         setError(`剧本预审完成，但自动保存失败：${saveError.message}`);
       }
     } catch (auditError) {
-      setError(auditError.message);
+      if (auditError.name === "AbortError") {
+        setError("已停止剧本预审");
+      } else {
+        setError(auditError.message);
+      }
     } finally {
       auditingScriptRef.current = false;
       setAuditingScript(false);
+      auditCtrlRef.current = null;
     }
   };
 
@@ -526,16 +597,21 @@ export default function App() {
     setSegmenting(true);
     setError("");
     setManualPrompt("");
+    const controller = new AbortController();
+    segmentCtrlRef.current = controller;
     try {
       await flushImageSaves();
-      const result = await api.segment({
-        story,
-        notes,
-        defaultDuration: duration,
-        demoMode: engine === "demo",
-        images,
-        ...(inputMode === "screenplay" ? { inputMode: "screenplay" } : {}),
-      });
+      const result = await api.segment(
+        {
+          story,
+          notes,
+          defaultDuration: duration,
+          demoMode: engine === "demo",
+          images,
+          ...(inputMode === "screenplay" ? { inputMode: "screenplay" } : {}),
+        },
+        controller.signal,
+      );
       const nextNotes = result.notes || notes;
       setNotes(nextNotes);
       setSegments(reindexSegments(result.segments));
@@ -550,21 +626,16 @@ export default function App() {
       } catch (saveError) {
         setError(`分段完成，但自动保存失败：${saveError.message}`);
       }
-      if (localStorage.getItem("workbench-full-auto") !== "0") {
-        setNotice("分段完成，已按全自动模式继续生成");
-        await startAll({
-          engine,
-          useLastFrame: true,
-          startIndex: 0,
-          fullAuto: true,
-          initialSegments: result.segments,
-        });
-      }
     } catch (segmentError) {
-      setError(segmentError.message);
+      if (segmentError.name === "AbortError") {
+        setError("已停止分段");
+      } else {
+        setError(segmentError.message);
+      }
     } finally {
       segmentingRef.current = false;
       setSegmenting(false);
+      segmentCtrlRef.current = null;
     }
   };
 
@@ -574,16 +645,21 @@ export default function App() {
     setExpanding(true);
     setError("");
     setManualPrompt("");
+    const controller = new AbortController();
+    expandCtrlRef.current = controller;
     try {
       await flushImageSaves();
-      const result = await api.expand({
-        story,
-        notes,
-        segments,
-        images,
-        demoMode: engine === "demo",
-        defaultDuration: duration,
-      });
+      const result = await api.expand(
+        {
+          story,
+          notes,
+          segments,
+          images,
+          demoMode: engine === "demo",
+          defaultDuration: duration,
+        },
+        controller.signal,
+      );
       setSegments(reindexSegments(result.segments));
       setSelectedIndex(0);
       playCompleteSound();
@@ -597,10 +673,15 @@ export default function App() {
         setError(`时长检测完成，但自动保存失败：${saveError.message}`);
       }
     } catch (expandError) {
-      setError(expandError.message);
+      if (expandError.name === "AbortError") {
+        setError("已停止时长检测");
+      } else {
+        setError(expandError.message);
+      }
     } finally {
       expandingRef.current = false;
       setExpanding(false);
+      expandCtrlRef.current = null;
     }
   };
 
@@ -773,6 +854,8 @@ export default function App() {
     setError("");
     setNotice("");
     const controller = new AbortController();
+    logicCheckCtrlRef.current = controller;
+    logicCheckManualAbortRef.current = false;
     const timeout = setTimeout(() => controller.abort(), 60 * 60 * 1000);
     try {
       const result = await runLogicCheckFlow({
@@ -798,7 +881,11 @@ export default function App() {
       }
     } catch (logicError) {
       if (logicError.name === "AbortError") {
-        setError("逻辑/机位检测超过 60 分钟已自动停止，已完成片段已保存");
+        setError(
+          logicCheckManualAbortRef.current
+            ? "已停止逻辑/机位检测"
+            : "逻辑/机位检测超过 60 分钟已自动停止，已完成片段已保存",
+        );
       } else {
         setError(logicError.message);
       }
@@ -806,6 +893,7 @@ export default function App() {
       clearTimeout(timeout);
       logicCheckingRef.current = false;
       setLogicChecking(false);
+      logicCheckCtrlRef.current = null;
     }
   };
 
@@ -814,6 +902,15 @@ export default function App() {
   const repairSegment = (index) => {
     const segment = segments[index];
     if (segment) runLogicCheck({ segmentIds: [segment.id] });
+  };
+
+  // 停止按钮：abort 对应请求，前端立即恢复可操作状态（后端在途请求的结果会被丢弃）
+  const stopSegmenting = () => segmentCtrlRef.current?.abort();
+  const stopAuditing = () => auditCtrlRef.current?.abort();
+  const stopExpanding = () => expandCtrlRef.current?.abort();
+  const stopLogicCheck = () => {
+    logicCheckManualAbortRef.current = true;
+    logicCheckCtrlRef.current?.abort();
   };
 
   const applyOriginalFixes = async (items) => {
@@ -1170,6 +1267,72 @@ export default function App() {
     });
   };
 
+  const updateSegmentText = (index, patch) => {
+    if (!segments[index]) return;
+    const next = [...segments];
+    next[index] = { ...next[index], ...patch };
+    const reindexed = reindexSegments(next);
+    setSegments(reindexed);
+    persistSegments(reindexed).catch((saveError) => {
+      setError(`片段原文保存失败：${saveError.message}`);
+    });
+  };
+
+  const regenerateSegmentPrompt = async (index) => {
+    const segment = segments[index];
+    if (!segment || regeneratingIndex !== null) return;
+    setError("");
+    setRegeneratingIndex(index);
+    try {
+      await flushImageSaves();
+      const previous = index > 0 ? segments[index - 1] : null;
+      const next = index + 1 < segments.length ? segments[index + 1] : null;
+      // 抽卡必须带上一段真实尾帧/运动上下文（results.segmentIndex 是 1 基，当前段 index 的上一段 = segmentIndex 为 index 的结果）
+      const prevResult = (job?.results || []).find(
+        (item) => item.segmentIndex === index,
+      );
+      const useLastFrame = job?.options?.useLastFrame !== false;
+      const continuityMode =
+        index === 0 && job?.options?.startIndex === 0 && job?.initialStartFrameUrl
+          ? "start"
+          : index > 0 && useLastFrame && prevResult?.lastFrameUrl
+            ? "continuation"
+            : null;
+      const result = await api.prompt({
+        story,
+        notes,
+        segment,
+        images,
+        demoMode: engine === "demo",
+        defaultDuration: duration,
+        previous,
+        next,
+        useLastFrame,
+        continuityMode,
+        lastFramePath: prevResult?.lastFramePath || null,
+        lastFrameFileUrl: prevResult?.lastFrameUrl || null,
+        lastVideoPath: prevResult?.videoPath || null,
+        lastVideoFileUrl: prevResult?.videoUrl || null,
+      });
+      setSegmentPrompts((prev) => ({
+        ...prev,
+        [index]: {
+          prompt: result.finalPrompt || result.promptBody || "",
+          mode: result.mode || segment.mode || "",
+          constraintsLength: result.constraintsLength || 0,
+          time: new Date().toLocaleTimeString("zh-CN", {
+            hour: "2-digit",
+            minute: "2-digit",
+          }),
+        },
+      }));
+    } catch (promptError) {
+      setError(`第 ${index + 1} 段提示词生成失败：${promptError.message}`);
+    } finally {
+      setRegeneratingIndex(null);
+    }
+  };
+
   const clearSegmentStatuses = async () => {
     if (!segments.length) return;
     const next = segments.map((segment) => ({
@@ -1224,6 +1387,8 @@ export default function App() {
     } else if (mode === "extend") {
       next[index] = {
         ...segment,
+        // 手动延长标记：续跑时长同步时跳过该段，保留手动调整的时长
+        manualDuration: true,
         durationSeconds: Math.min(15, (Number(segment.durationSeconds) || 10) + 2),
         fitCheck: null,
         logicCheck: { passed: true, issues: "", fixedBy: null, error: false, originalFixes: [] },
@@ -1553,6 +1718,30 @@ export default function App() {
       <div className="boot-screen">
         <Clapperboard size={30} />
         <span>正在启动工作台…</span>
+        <div className="boot-server">
+          <input
+            className="text-input"
+            type="text"
+            value={bootServer}
+            placeholder="后端地址（本机留空=127.0.0.1:8787，远端填 Tailscale IP:8787）"
+            onChange={(event) => setBootServer(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                setServerBase(bootServer || "http://127.0.0.1:8787");
+                window.location.reload();
+              }
+            }}
+          />
+          <button
+            className="primary-button"
+            onClick={() => {
+              setServerBase(bootServer || "http://127.0.0.1:8787");
+              window.location.reload();
+            }}
+          >
+            连接
+          </button>
+        </div>
       </div>
     );
   }
@@ -1571,11 +1760,22 @@ export default function App() {
             <h1>MiniMax H3 连续剧情工作台</h1>
             <span>参考图不限 · 起始帧只用于首段 · 尾帧连续性参考</span>
           </div>
+          <span className="status-pill build-tag" title="前端产物构建版本：看到 23:45 说明已加载最新代码（非最新请 Ctrl+F5 强刷）">
+            <Timer size={13} />
+            v{BUILD_VERSION}
+          </span>
         </div>
         <div className="topbar-status">
           <span className="status-pill live" title="正片模式：草稿 + Sigma 精修双采样">
             <Clapperboard size={13} />
             正片模式
+          </span>
+          <span
+            className={`status-pill ${isOperator ? "ok" : "muted"}`}
+            title={isOperator ? "本机已填管理密钥，可操作" : "本机未填管理密钥，仅能浏览与下载视频"}
+          >
+            <Settings2 size={13} />
+            {isOperator ? "操作模式" : "浏览模式"}
           </span>
           <button
             className="status-pill topbar-pill-button"
@@ -1597,10 +1797,26 @@ export default function App() {
             <Settings2 size={15} />
             运行设置
           </button>
-          <button className="topbar-settings" onClick={() => setScenePrevizOpen(true)}>
-            <Boxes size={15} />
-            3D 运镜预演
-          </button>
+          {isOperator && (
+            <>
+              <button className="topbar-settings" onClick={() => setScenePrevizOpen(true)}>
+                <Boxes size={15} />
+                3D 运镜预演
+              </button>
+              <button className="topbar-settings" onClick={() => setRoomModelOpen(true)}>
+                <Boxes size={15} />
+                房间建模
+              </button>
+              <button className="topbar-settings" onClick={() => setCharRigOpen(true)}>
+                <Boxes size={15} />
+                角色动作
+              </button>
+              <button className="topbar-settings" onClick={() => setAgentOpen(true)}>
+                <Bot size={15} />
+                总控导演
+              </button>
+            </>
+          )}
           <span className={`status-pill ${engine === "demo" ? "demo" : "live"}`}>
             <Radio size={13} />
             {engine === "demo" ? "演示模式" : "真实工作流"}
@@ -1682,8 +1898,10 @@ export default function App() {
             onDurationChange={setDuration}
             onGenerateSegments={generateSegments}
             segmenting={segmenting}
+            onStopSegmenting={stopSegmenting}
             onAuditScript={runScriptAudit}
             auditing={auditingScript}
+            onStopAuditing={stopAuditing}
             projects={projects}
             activeProjectId={activeProjectId}
             onSaveProject={saveCurrentProject}
@@ -1701,10 +1919,12 @@ export default function App() {
             currentSegmentIndex={job?.currentSegmentIndex}
             onExpandAll={expandAllSegments}
             expanding={expanding}
+            onStopExpanding={stopExpanding}
             onReenrich={reenrichSegments}
             reenriching={reenriching}
             onLogicCheck={runLogicCheck}
             logicChecking={logicChecking}
+            onStopLogicCheck={stopLogicCheck}
             onRepairFailed={repairFailedSegments}
             onRepairSegment={repairSegment}
             onClearStatuses={clearSegmentStatuses}
@@ -1725,6 +1945,10 @@ export default function App() {
             onSplitSegment={splitSegment}
             imageJobType={imageJobType}
             onUpdateDialogue={updateSegmentDialogue}
+            onUpdateSegmentText={updateSegmentText}
+            onRegeneratePrompt={regenerateSegmentPrompt}
+            segmentPrompts={segmentPrompts}
+            regeneratingIndex={regeneratingIndex}
             onReattribute={reattributeDialogue}
             reattributing={reattributing}
             jobId={jobId}
@@ -1754,6 +1978,7 @@ export default function App() {
             onHqExport={handleHqExport}
             hqExporting={hqExporting}
             manualPrompt={manualPrompt}
+            readOnly={!isOperator}
             manualPromptConstraintsLength={manualPromptConstraintsLength}
           />
         </div>
@@ -1790,6 +2015,7 @@ export default function App() {
             repairingTail={imageJobType === "tailFix"}
             onDeleteJob={handleDeleteJob}
             deletingJobIds={deletingJobIds}
+            readOnly={!isOperator}
           />
         )}
       </main>
@@ -1799,6 +2025,23 @@ export default function App() {
         }}>
           <ScenePrevizPanel onClose={() => setScenePrevizOpen(false)} />
         </div>
+      )}
+      {roomModelOpen && (
+        <div className="modal-backdrop" onMouseDown={(event) => {
+          if (event.target === event.currentTarget) setRoomModelOpen(false);
+        }}>
+          <RoomModelPanel onClose={() => setRoomModelOpen(false)} />
+        </div>
+      )}
+      {charRigOpen && (
+        <div className="modal-backdrop" onMouseDown={(event) => {
+          if (event.target === event.currentTarget) setCharRigOpen(false);
+        }}>
+          <CharacterRigPanel onClose={() => setCharRigOpen(false)} />
+        </div>
+      )}
+      {agentOpen && (
+        <AgentPanel jobId={jobId} job={job} onClose={() => setAgentOpen(false)} />
       )}
       {settingsOpen && (
         <div className="modal-backdrop" onMouseDown={(event) => {

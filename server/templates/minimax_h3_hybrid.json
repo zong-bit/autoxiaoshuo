@@ -19,7 +19,7 @@
   "8": {
     "inputs": {
       "model": ["7", 0],
-      "lora_name": "MysticXXX_MMH3-V1.safetensors",
+      "lora_name": "MysticXXX_MMH3-V4.safetensors",
       "strength_model": 0.5
     },
     "class_type": "LoraLoaderModelOnly",
@@ -146,11 +146,10 @@
       "height": ["26", 1],
       "length": ["150", 1],
       "ref_image_size": "match",
-      "also_ref_first_frame": false,
       "ref_audios.ref_audio_0": ["18", 0]
     },
-    "class_type": "MiniMaxH3HybridRefAndKeyframe",
-    "_meta": { "title": "草稿条件(参考图+首帧锚点+参考音频)" }
+    "class_type": "MiniMaxH3ReferenceToVideo",
+    "_meta": { "title": "条件注入(参考图/音频/提示词→positive+潜空间)" }
   },
   "970": {
     "inputs": {
@@ -204,12 +203,12 @@
   "22": {
     "inputs": {
       "scheduler": "beta",
-      "steps": 20,
+      "steps": 10,
       "denoise": 1,
       "model": ["805", 0]
     },
     "class_type": "BasicScheduler",
-    "_meta": { "title": "草稿调度 20步" }
+    "_meta": { "title": "草稿调度 10步" }
   },
   "23": {
     "inputs": {
@@ -223,14 +222,14 @@
   },
   "807": {
     "inputs": {
-      "sigmas": ["23", 0],
+      "sigmas": ["22", 0],
       "steps": 1,
       "start_at_sigma": 0.75,
       "end_at_sigma": 0.7,
       "spacing": "cosine"
     },
     "class_type": "ExtendIntermediateSigmas",
-    "_meta": { "title": "精修中间sigma扩展" }
+    "_meta": { "title": "草稿中间sigma扩展" }
   },
   "808": {
     "inputs": {
@@ -241,7 +240,7 @@
       "spacing": "cosine"
     },
     "class_type": "H3SigmaRefiner",
-    "_meta": { "title": "H3Sigma细化" }
+    "_meta": { "title": "草稿Sigma细化(挂草稿采样器前)" }
   },
   "36": {
     "inputs": {
@@ -256,11 +255,11 @@
       "noise": ["19", 0],
       "guider": ["36", 0],
       "sampler": ["21", 0],
-      "sigmas": ["22", 0],
+      "sigmas": ["808", 0],
       "latent_image": ["960", 1]
     },
     "class_type": "SamplerCustomAdvanced",
-    "_meta": { "title": "草稿采样 20步" }
+    "_meta": { "title": "草稿采样 10步(带Sigma细化)" }
   },
   "38": {
     "inputs": {
@@ -280,10 +279,10 @@
   },
   "809": {
     "inputs": {
-      "av_latent": ["37", 0]
+      "av_latent": ["37", 1]
     },
     "class_type": "LTXVSeparateAVLatent",
-    "_meta": { "title": "分离AV潜空间" }
+    "_meta": { "title": "分离AV潜空间(取denoised)" }
   },
   "810": {
     "inputs": {
@@ -311,21 +310,21 @@
   "44": {
     "inputs": {
       "model": ["805", 0],
-      "conditioning": ["960", 2]
+      "conditioning": ["960", 0]
     },
     "class_type": "BasicGuider",
-    "_meta": { "title": "精修Guider(refs-only)" }
+    "_meta": { "title": "精修Guider(参考注入)" }
   },
   "45": {
     "inputs": {
       "noise": ["20", 0],
       "guider": ["44", 0],
       "sampler": ["21", 0],
-      "sigmas": ["808", 0],
+      "sigmas": ["23", 0],
       "latent_image": ["811", 0]
     },
     "class_type": "SamplerCustomAdvanced",
-    "_meta": { "title": "精修采样 Sigma细化" }
+    "_meta": { "title": "精修采样 2步/0.2" }
   },
   "46": {
     "inputs": {

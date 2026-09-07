@@ -58,6 +58,8 @@ export function splitSegmentIntoParts(segment, story, partCount) {
   }
   const total = end - start + 1;
   if (total < count) return [];
+  // 避免拆出过碎片段：拆成 count 段时平均每段至少 2 个句号单元，内容不足宁可保留原段
+  if (total < count * 2) return [];
   const base = Math.floor(total / count);
   const remainder = total % count;
   const sizes = [];
@@ -553,6 +555,14 @@ async function fitAndSplitSegment({
     return [base];
   }
 
+  // 最小篇幅保护：内容过短的分段不拆，避免产生过碎片段
+  const unitCount = splitUnits(segment.storyText || "").length;
+  if (unitCount < 4) {
+    onProgress?.(`${segment.title} 内容较短（${unitCount} 句），虽超容量但不拆分，避免过度切碎`);
+    return [base];
+  }
+
+  // 拆分级联封顶：最多拆成 2 段，不再继续拆 3/4 段——拆太碎会让每段远低于容量、白白增加段数与衔接开销
   const parts2 = splitSegmentIntoParts(segment, story, 2);
   if (parts2.length >= 2) {
     onProgress?.(`${segment.title} 超过时长容量，拆成 2 段后重新检测`);
@@ -572,47 +582,9 @@ async function fitAndSplitSegment({
       if (!fitted.fitCheck.fits) allFit2 = false;
     }
     if (allFit2) return fitted2;
-  }
-
-  const parts3 = splitSegmentIntoParts(segment, story, 3);
-  if (parts3.length >= 3) {
-    onProgress?.(`${segment.title} 拆成 2 段后仍有超时，拆成 3 段重新检测`);
-    const fitted3 = [];
-    for (const part of parts3) {
-      fitted3.push(
-        await fitOne({
-          segment: part,
-          story,
-          settings,
-          demoMode,
-          duration,
-          imageList,
-          signal,
-        }),
-      );
-    }
-    if (fitted3.every((part) => part.fitCheck.fits)) return fitted3;
-
-    const parts4 = splitSegmentIntoParts(segment, story, 4);
-    if (parts4.length >= 4) {
-      onProgress?.(`${segment.title} 拆成 3 段后仍有超时，拆成 4 段重新检测`);
-      const fitted4 = [];
-      for (const part of parts4) {
-      fitted4.push(
-        await fitOne({
-          segment: part,
-          story,
-          settings,
-          demoMode,
-          duration,
-          imageList,
-          signal,
-        }),
-      );
-      }
-      return fitted4;
-    }
-    return fitted3;
+    // 2 段仍超容量：保留拆好的 2 段（比原 1 段更接近容量），不再继续拆分
+    onProgress?.(`${segment.title} 拆成 2 段后仍偏长，保留 2 段（不再继续拆分，避免过度切碎）`);
+    return fitted2;
   }
 
   return [base];

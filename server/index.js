@@ -14,7 +14,7 @@ import {
   removeAudioAsset,
   migrateLegacyVoiceRef,
 } from "./lib/audioStore.js";
-import { checkLlm } from "./lib/llm.js";
+import { checkLlm, withLlmAbort } from "./lib/llm.js";
 import { ComfyClient } from "./lib/comfy.js";
 import { requiredVideoModels } from "./lib/workflow.js";
 import { gpuQueueStats } from "./lib/gpuQueue.js";
@@ -39,9 +39,11 @@ import {
 } from "./lib/blocking.js";
 import { describeCameraPlan, CAMERA_REF_FILE_PREFIX } from "./lib/cameraPreview.js";
 import { importSceneFromReport, runImg2Scene } from "./lib/sceneImport.js";
-import { runTrellisScene, runTrellisCharacter, listTrellisModels, listImageTrellisAssets, deleteTrellisAsset } from "./lib/trellis.js";
+import { runTrellisScene, runTrellisCharacter, runTrellisMultiview, runCharacterRig, ensureCharacterRig, listTrellisModels, listImageTrellisAssets, deleteTrellisAsset } from "./lib/trellis.js";
 import { probeVideo } from "./lib/qc.js";
 import { listAssetSets, saveAssetSet, applyAssetSet, deleteAssetSet } from "./lib/assetSets.js";
+import { listVideoTemplates } from "./lib/workflow.js";
+import * as agent from "./lib/agent.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -51,6 +53,23 @@ const PORT = Number(process.env.PORT || 8787);
 app.use(cors());
 app.use(express.json({ limit: "12mb" }));
 app.use("/media", express.static(DATA_DIR, { maxAge: "1h", index: false }));
+
+// 访问鉴权：access.adminKey 非空时，写操作需 X-Admin-Key 头匹配（实现「操作/浏览模式」）。
+// 未配置密钥时全放行（单机行为不变）。GET/HEAD/OPTIONS 与只读查询（/status /health）放行。
+const READ_ONLY_API_PATH = new Set(["/status", "/health"]);
+app.use("/api", async (req, res, next) => {
+  try {
+    const adminKey = String((await loadSettings()).access?.adminKey || "");
+    if (!adminKey) return next();
+    if (req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS") return next();
+    if (req.method === "POST" && READ_ONLY_API_PATH.has(req.path)) return next();
+    if (String(req.headers["x-admin-key"] || "") === adminKey) return next();
+    return res.status(401).json({ error: "需要管理密钥（操作模式）" });
+  } catch {
+    // 鉴权读取异常不阻断服务，放行到下游
+    return next();
+  }
+});
 
 function runHandler(fn) {
   return async (req, res) => {
@@ -182,10 +201,38 @@ app.post(
     res.json({ ok: true, ...data, glbUrl: serverPathToUrl(data.glbPath), objUrl: serverPathToUrl(data.objPath) });
   }),
 );
+// 房间建模：双视角(前/后)联合重建，含内间；与人物建模(character)严格区分。
+app.post(
+  "/api/trellis/multiview",
+  runHandler(async (req, res) => {
+    const body = req.body || {};
+    const settings = await loadSettings();
+    const data = await runTrellisMultiview(body.frontImagePath, body.backImagePath, { ...body, comfyUrl: settings.trellis?.baseUrl });
+    res.json({ ok: true, ...data, glbUrl: serverPathToUrl(data.glbPath), objUrl: serverPathToUrl(data.objPath) });
+  }),
+);
 app.get(
   "/api/trellis/models",
   runHandler(async (_req, res) => {
     res.json({ ok: true, models: await listTrellisModels() });
+  }),
+);
+// 人物动作绑定：静态角色 GLB → 带骨骼+46动作的 GLB（Blender 权重转移，4080 本地执行）。
+// 与房间建模/人物建模独立：输入是已重建的角色 GLB，输出保留骨骼可换姿势。
+app.post(
+  "/api/trellis/rig",
+  runHandler(async (req, res) => {
+    const body = req.body || {};
+    const data = await runCharacterRig(body.inputGlb, body);
+    res.json({ ok: true, ...data, glbUrl: serverPathToUrl(data.glbPath) });
+  }),
+);
+app.post(
+  "/api/trellis/rig/ensure",
+  runHandler(async (req, res) => {
+    const body = req.body || {};
+    const data = await ensureCharacterRig(body.inputGlb, body);
+    res.json({ ok: true, ...data, glbUrl: serverPathToUrl(data.glbPath) });
   }),
 );
 
@@ -349,6 +396,14 @@ app.delete(
   runHandler(async (req, res) => {
     await deleteAssetSet(req.params.name);
     res.json({ ok: true, sets: await listAssetSets() });
+  }),
+);
+
+// H3 视频工作流模板列表：正式模板 minimax_h3_hybrid + 用户放入的极速验证模板候选
+app.get(
+  "/api/templates",
+  runHandler(async (_req, res) => {
+    res.json({ ok: true, templates: await listVideoTemplates() });
   }),
 );
 
@@ -614,6 +669,14 @@ app.post(
   }),
 );
 
+// 预览类接口的客户端断开取消：前端「停止」会断开连接，req 一 close 就 abort，
+// 通过 withLlmAbort 注入当前请求作用域，中断所有在途/排队中的 LLM 调用。
+function clientAbortController(req) {
+  const controller = new AbortController();
+  req.on("close", () => controller.abort());
+  return controller;
+}
+
 app.post(
   "/api/segment",
   runHandler(async (req, res) => {
@@ -638,7 +701,7 @@ app.post(
           ...segment,
           globalNotes: String(notes || ""),
         }))
-      : await manager.segmentStory(tempJob);
+      : await withLlmAbort(clientAbortController(req), () => manager.segmentStory(tempJob));
     res.json({ segments, count: segments.length, notes: tempJob.notes });
   }),
 );
@@ -688,6 +751,7 @@ app.post(
     const { story, notes = "", segments, images, demoMode = false, defaultDuration = 10 } = req.body;
     if (!Array.isArray(segments) || !segments.length) throw new Error("请先生成分段");
     if (!story || !String(story).trim()) throw new Error("请先输入小说或剧情内容");
+    const controller = clientAbortController(req);
     const settings = await loadSettings();
     const extractedStory = extractGlobalNotes(String(story));
     const cleanStory = extractedStory.cleanStory;
@@ -726,29 +790,33 @@ app.post(
       },
     );
     if (fillSegments.length) {
-      const enrichedFills = await manager.enrichSegments({
-        segments: fillSegments,
-        story: cleanStory,
-        globalNotes: String(notes || "") || extractedStory.notes,
-        images: images || (await listImages()),
-        settings,
-        duration: Number(defaultDuration),
-        checkContentFit: false,
-      });
+      const enrichedFills = await withLlmAbort(controller, async () =>
+        manager.enrichSegments({
+          segments: fillSegments,
+          story: cleanStory,
+          globalNotes: String(notes || "") || extractedStory.notes,
+          images: images || (await listImages()),
+          settings,
+          duration: Number(defaultDuration),
+          checkContentFit: false,
+        }),
+      );
       const enrichedById = new Map(enrichedFills.map((segment) => [segment.id, segment]));
       repairedSegments = repairedSegments.map(
         (segment) => enrichedById.get(segment.id) || segment,
       );
     }
-    const expanded = await expandSegments({
-      segments: repairedSegments,
-      story: cleanStory,
-      images: images || (await listImages()),
-      settings,
-      demoMode: Boolean(demoMode),
-      duration: Number(defaultDuration),
-      force: true,
-    });
+    const expanded = await withLlmAbort(controller, async () =>
+      expandSegments({
+        segments: repairedSegments,
+        story: cleanStory,
+        images: images || (await listImages()),
+        settings,
+        demoMode: Boolean(demoMode),
+        duration: Number(defaultDuration),
+        force: true,
+      }),
+    );
     const missingSplit = expanded.filter(
       (segment) => {
         const freeCamera = isFreeCameraMode(
@@ -771,14 +839,16 @@ app.post(
     );
     let finalSegments = expanded;
     if (missingSplit.length) {
-      const enrichedSplit = await manager.enrichSegments({
-        segments: missingSplit,
-        story: cleanStory,
-        globalNotes: String(notes || "") || extractedStory.notes,
-        images: images || (await listImages()),
-        settings,
-        duration: Number(defaultDuration),
-      });
+      const enrichedSplit = await withLlmAbort(controller, async () =>
+        manager.enrichSegments({
+          segments: missingSplit,
+          story: cleanStory,
+          globalNotes: String(notes || "") || extractedStory.notes,
+          images: images || (await listImages()),
+          settings,
+          duration: Number(defaultDuration),
+        }),
+      );
       const enrichedById = new Map(enrichedSplit.map((segment) => [segment.id, segment]));
       finalSegments = expanded.map(
         (segment) => enrichedById.get(segment.id) || segment,
@@ -794,13 +864,15 @@ app.post(
     const { story, notes = "", images, demoMode = false } = req.body;
     if (!String(story || "").trim()) throw new Error("请先输入小说或剧情内容");
     const settings = await loadSettings();
-    const result = await auditScript({
-      story,
-      notes,
-      images: images || [],
-      settings,
-      demoMode: Boolean(demoMode),
-    });
+    const result = await withLlmAbort(clientAbortController(req), () =>
+      auditScript({
+        story,
+        notes,
+        images: images || [],
+        settings,
+        demoMode: Boolean(demoMode),
+      }),
+    );
     res.json(result);
   }),
 );
@@ -820,6 +892,7 @@ app.post(
       originalFixes,
     } = req.body;
     if (!Array.isArray(segments) || !segments.length) throw new Error("请先生成分段");
+    const controller = clientAbortController(req);
     const settings = await loadSettings();
     let rawStory = String(story || "");
     let resolvedSegments = segments.map((segment) => ({
@@ -839,17 +912,19 @@ app.post(
       globalNotes: segment.globalNotes || cleanNotes,
     }));
     const sequential = true;
-    const result = await checkSegmentsLogic({
-      segments: resolvedSegments,
-      story: rawStory,
-      notes: cleanNotes,
-      settings,
-      demoMode: Boolean(demoMode),
-      sequential,
-      onlyFailed: Boolean(onlyFailed),
-      segmentIds,
-      images: images || [],
-    });
+    const result = await withLlmAbort(controller, () =>
+      checkSegmentsLogic({
+        segments: resolvedSegments,
+        story: rawStory,
+        notes: cleanNotes,
+        settings,
+        demoMode: Boolean(demoMode),
+        sequential,
+        onlyFailed: Boolean(onlyFailed),
+        segmentIds,
+        images: images || [],
+      }),
+    );
     res.json({
       segments: result.segments,
       issues: result.issues,
@@ -871,6 +946,7 @@ app.post(
       segmentIds,
     } = req.body;
     if (!Array.isArray(segments) || !segments.length) throw new Error("请先生成分段");
+    const controller = clientAbortController(req);
     const settings = await loadSettings();
     const extractedStory = extractGlobalNotes(String(story || ""));
     const cleanNotes = String(notes || "") || extractedStory.notes;
@@ -880,15 +956,17 @@ app.post(
       dialogueLines:
         segment.dialogueLines || extractDialogueLines(segment.storyText || ""),
     }));
-    const result = await checkSegmentsCameras({
-      segments: resolvedSegments,
-      story: extractedStory.cleanStory,
-      notes: cleanNotes,
-      settings,
-      demoMode: Boolean(demoMode),
-      images: images || [],
-      segmentIds,
-    });
+    const result = await withLlmAbort(controller, () =>
+      checkSegmentsCameras({
+        segments: resolvedSegments,
+        story: extractedStory.cleanStory,
+        notes: cleanNotes,
+        settings,
+        demoMode: Boolean(demoMode),
+        images: images || [],
+        segmentIds,
+      }),
+    );
     const cameraPositions = result.cameraPositions || [];
     const updatedNotes = cameraPositions.length
       ? `${cleanNotes}\n\n## 机位补充（自检生成）\n${cameraPositions.join("\n")}`
@@ -913,8 +991,11 @@ app.post(
       useLastFrame = false,
       demoMode = false,
       defaultDuration = 10,
+      lastFramePath,
+      lastFrameFileUrl,
       lastVideoPath,
       lastVideoFileUrl,
+      continuityMode = null,
     } = req.body;
     if (!segment?.storyText) throw new Error("请先选择一个分段");
     const settings = await loadSettings();
@@ -935,14 +1016,20 @@ app.post(
       },
       initialStartFramePath: null,
       initialStartFrameUrl: null,
-      lastFramePath: null,
-      lastFrameFileUrl: null,
+      lastFramePath: typeof lastFramePath === "string" ? lastFramePath : null,
+      lastFrameFileUrl: typeof lastFrameFileUrl === "string" ? lastFrameFileUrl : null,
       lastVideoPath: typeof lastVideoPath === "string" ? lastVideoPath : null,
       lastVideoFileUrl: typeof lastVideoFileUrl === "string" ? lastVideoFileUrl : null,
     };
     const previous = req.body.previous || null;
     const next = req.body.next || null;
-    const result = await manager.generateScenePrompt(tempJob, segment, previous, next);
+    const result = await manager.generateScenePrompt(
+      tempJob,
+      segment,
+      previous,
+      next,
+      continuityMode,
+    );
     res.json(result);
   }),
 );
@@ -1308,9 +1395,118 @@ app.get("/api/jobs/:id/events", (req, res) => {
   if (!ok) res.status(404).json({ error: "任务不存在" });
 });
 
+// 总控 Agent：读取任务级对话/指令/求助记录（惰性——无记录时返回空状态）
+app.get(
+  "/api/jobs/:id/agent",
+  runHandler(async (req, res) => {
+    const job = manager.get(req.params.id);
+    if (!job) return res.status(404).json({ error: "任务不存在" });
+    const settings = await loadSettings();
+    const state = agent.initAgentState(job, settings);
+    res.json({ ok: true, agentState: agent.publicAgentState(job), configured: agent.isAgentConfigured(settings) });
+  }),
+);
+
+// 总控 Agent：用户主动对话（带图可选）→ 写入对话/指令/系统反馈，返回回复与最新状态
+app.post(
+  "/api/jobs/:id/agent/chat",
+  runHandler(async (req, res) => {
+    const job = manager.get(req.params.id);
+    if (!job) return res.status(404).json({ error: "任务不存在" });
+    const settings = await loadSettings();
+    const userText = String(req.body?.text || "").trim();
+    if (!userText) return res.status(400).json({ error: "请输入要发给总控的内容" });
+    // 前端传 /media/uploads/... URL，转成本地路径供视觉模型读取
+    const images = (Array.isArray(req.body?.images) ? req.body.images : [])
+      .filter((p) => typeof p === "string")
+      .map((p) =>
+        p.startsWith("/media/uploads/")
+          ? path.join(UPLOADS_DIR, p.replace("/media/uploads/", ""))
+          : p,
+      )
+      .filter(Boolean);
+    const result = await agent.agentChat({
+      job,
+      settings,
+      userText,
+      images,
+      materials: {
+        kind: "chat",
+        segmentIndex: req.body?.segmentIndex != null ? Number(req.body.segmentIndex) : job.currentSegmentIndex ?? null,
+        promptBody: job.currentPrompt || "",
+      },
+      onEvent: (m) => manager.addEvent(job, "agent", `【总控】${m}`),
+    });
+    res.json({ ok: true, ...result });
+  }),
+);
+
+// 总控 Agent：手动压缩上下文（立即把更早的对话压进滚动摘要，原文只留最近 2 轮）
+app.post(
+  "/api/jobs/:id/agent/compress",
+  runHandler(async (req, res) => {
+    const job = manager.get(req.params.id);
+    if (!job) return res.status(404).json({ error: "任务不存在" });
+    const settings = await loadSettings();
+    if (!agent.isAgentConfigured(settings)) {
+      return res.status(400).json({ error: "总控 Agent 未配置，无法压缩上下文" });
+    }
+    const result = await agent.compressAgentContext({
+      job,
+      settings,
+      onEvent: (m) => manager.addEvent(job, "agent", `【总控】${m}`),
+    });
+    res.json({ ok: true, ...result });
+  }),
+);
+
+// 总控 Agent：停用某条已下发指令（不再注入下游，但保留记录）
+app.post(
+  "/api/jobs/:id/agent/directives/:directiveId/deactivate",
+  runHandler(async (req, res) => {
+    const job = manager.get(req.params.id);
+    if (!job) return res.status(404).json({ error: "任务不存在" });
+    const list = job.agentState?.directives || [];
+    const target = list.find((item) => item.id === req.params.directiveId);
+    if (!target) return res.status(404).json({ error: "指令不存在" });
+    target.active = false;
+    await manager.persistJob(job).catch(() => {});
+    res.json({ ok: true, agentState: agent.publicAgentState(job) });
+  }),
+);
+
+// 总控 Agent：将系统反馈标记为已读
+app.post(
+  "/api/jobs/:id/agent/notes/:noteId/read",
+  runHandler(async (req, res) => {
+    const job = manager.get(req.params.id);
+    if (!job) return res.status(404).json({ error: "任务不存在" });
+    const list = job.agentState?.systemNotes || [];
+    const target = list.find((item) => item.id === req.params.noteId);
+    if (!target) return res.status(404).json({ error: "反馈不存在" });
+    target.read = true;
+    await manager.persistJob(job).catch(() => {});
+    res.json({ ok: true, agentState: agent.publicAgentState(job) });
+  }),
+);
+
 const distDir = path.join(__dirname, "..", "dist");
 try {
   await fs.access(distDir);
+  // 网页工作台仅限本机访问：Tauri 客户端自带打包界面（frontendDist 已内嵌），不依赖后端网页；
+  // 远端浏览器一律 403。/api 与 /media 保持对外——远端 Tauri 客户端走 /api（写操作仍需管理密钥），
+  // 远端机器浏览视频/模型拉图走 /media。
+  app.use((req, res, next) => {
+    const isApi = req.path === "/api" || req.path.startsWith("/api/");
+    const isMedia = req.path === "/media" || req.path.startsWith("/media/");
+    if (isApi || isMedia) return next();
+    const host = req.socket.remoteAddress || "";
+    const isLoopback = host === "127.0.0.1" || host === "::1" || host === "::ffff:127.0.0.1";
+    if (!isLoopback) {
+      return res.status(403).type("text/plain; charset=utf-8").send("网页工作台仅限本机访问，请使用 Tauri 客户端");
+    }
+    next();
+  });
   // HTML 必须每次重校验（no-cache=带 ETag 重新验证，未变走 304）：
   // 默认启发式缓存会把旧 index.html 连同旧指纹包一起钉在浏览器里，重建后页面跑的还是几轮前的旧代码。
   app.use(

@@ -3,9 +3,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const TEMPLATE_PATH = path.join(__dirname, "..", "templates", "minimax_h3_hybrid.json");
+const TEMPLATES_DIR = path.join(__dirname, "..", "templates");
+const TEMPLATE_PATH = path.join(TEMPLATES_DIR, "minimax_h3_hybrid.json");
 
-const HYBRID = "960";
+const REF_NODE = "960";
 const REF_AUDIO = "18";
 const PREV_VIDEO = "970";
 const MOTION_CONTEXT = "59";
@@ -26,21 +27,14 @@ const TURBO_LORA = "802";
 const WUSHU_LORA = "806";
 const DRAFT_SCHEDULER = "22";
 
-// hybrid 融合模板的精修链（fastMode 时整链摘除，草稿直出）
-const REFINE_NODES = [
-  "23",
-  "807",
-  "808",
-  "20",
-  "44",
-  "45",
-  "46",
-  "47",
-  "809",
-  "810",
-  "811",
-  "27",
-];
+// 二采（草稿+精修双采样）＝精修采样链，fastMode（二采关闭）时整链摘除，草稿直出；
+// 注意：H3SigmaRefiner(808)/ExtendIntermediateSigmas(807) 已移到草稿采样器前（对齐 August 原版），
+// 属于草稿链，任何模式下都保留，不随二采开关摘除。
+// 高清放大＝潜空间 1.5x 放大链，独立于二采控制。
+const REFINE_SAMPLING_NODES = ["23", "20", "44", "45", "27"];
+const UPSCALE_CHAIN_NODES = ["809", "810", "811"];
+// 精修解码节点：二采关闭但放大开启时保留，改接放大后的潜空间直出
+const REFINE_DECODE_NODES = ["46", "47"];
 
 export const ASPECT_RATIOS = [
   { value: "16:9 (Widescreen)", label: "16:9 横屏宽幅" },
@@ -64,11 +58,45 @@ function validMegapixels(value, fallback) {
 
 let templateCache = null;
 
-export async function loadTemplate() {
-  if (!templateCache) {
-    templateCache = JSON.parse(await fs.readFile(TEMPLATE_PATH, "utf8"));
+// 模板按名加载：默认 minimax_h3_hybrid.json（正式模板）；验证模板传 templateName
+//（server/templates/ 下文件名，需与正式模板同一套节点结构——节点 ID 约定一致，仅参数/LoRA 不同）。
+// 名称做 basename 约束防路径穿越；每次返回深拷贝，避免调用方修改污染缓存。
+export async function loadTemplate(templateName = "") {
+  const raw = String(templateName || "").trim();
+  const file = raw
+    ? path.join(TEMPLATES_DIR, path.basename(raw.endsWith(".json") ? raw : `${raw}.json`))
+    : TEMPLATE_PATH;
+  if (templateCache && templateCache.file === file) {
+    return structuredClone(templateCache.workflow);
   }
-  return structuredClone(templateCache);
+  const workflow = JSON.parse(await fs.readFile(file, "utf8"));
+  templateCache = { file, workflow };
+  return structuredClone(workflow);
+}
+
+// 列出可用的 H3 视频工作流模板（正式模板 + 用户放入的验证模板候选），供设置面板选择
+export async function listVideoTemplates() {
+  try {
+    const entries = await fs.readdir(TEMPLATES_DIR, { withFileTypes: true });
+    return entries
+      .filter((entry) => entry.isFile() && entry.name.toLowerCase().endsWith(".json"))
+      .map((entry) => path.basename(entry.name, ".json"))
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+// 模板结构约定校验：极速验证模板必须与正式模板同一套节点 ID（否则 buildWorkflow 的
+// 注入逻辑无处安放，直接报清晰错误，避免任务中途崩在晦涩的 TypeError 上）。
+const TEMPLATE_REQUIRED_NODES = ["22", "26", "48", "143", "151", "165", "960"];
+export function assertTemplateCompatible(workflow) {
+  const missing = TEMPLATE_REQUIRED_NODES.filter((nodeId) => !workflow[nodeId]);
+  if (missing.length) {
+    throw new Error(
+      `工作流模板与正式模板节点结构不兼容（缺少节点 ${missing.join("、")}）。极速验证模板需基于 minimax_h3_hybrid.json 改参数/LoRA，保持节点 ID 一致`,
+    );
+  }
 }
 
 const LOADER_KINDS = {
@@ -135,7 +163,9 @@ export async function buildWorkflow({
   jobId,
   segmentIndex,
   outputBaseName,
-  quality = "final",
+  // 默认值与产品约定一致：二采关（极速草稿直出）＋放大关；调用方要重链必须显式传参
+  quality = "fast",
+  upscale = false,
   aspectRatio,
   draftMegapixels,
   finalMegapixels,
@@ -144,11 +174,16 @@ export async function buildWorkflow({
   loraChain,
   contextLatentClipIndex = null,
   saveLatent = true,
+  templateName,
+  onEvent = () => {},
 }) {
-  const workflow = await loadTemplate();
+  const workflow = await loadTemplate(templateName);
+  assertTemplateCompatible(workflow);
   const baseName = outputBaseName || `片段${String(segmentIndex || 1).padStart(2, "0")}`;
   const folder = jobId ? `MiniMaxH3/${jobId}` : "MiniMaxH3/auto";
-  const fastMode = quality === "fast";
+  const fastMode = quality === "fast"; // 二采关闭＝草稿直出
+  // 高清放大开关（潜空间 1.5x）：只有显式传 true 才启用，避免 undefined 误走放大链
+  const upscaleEnabled = upscale === true;
 
   const aspect = validAspect(aspectRatio);
   workflow[DRAFT_RESOLUTION].inputs.aspect_ratio = aspect;
@@ -198,7 +233,14 @@ export async function buildWorkflow({
   const prevVideo = (refVideos || []).find((video) => video.source === "lastVideo");
   const extraVideos = (refVideos || []).filter((video) => video.source !== "lastVideo");
 
-  const audioList = (refAudios || []).filter((audio) => audio?.filename).slice(0, 4);
+  // MiniMaxH3ReferenceToVideo 参考音频最多 3 路（ref_audio_0..2）
+  const audioCandidates = (refAudios || []).filter((audio) => audio?.filename);
+  const audioList = audioCandidates.slice(0, 3);
+  if (audioCandidates.length > audioList.length) {
+    onEvent(
+      `参考音频超出 H3 上限 3 路：仅注入前 3 路（${audioCandidates.map((audio) => audio.label || audio.filename).join("、")}）`,
+    );
+  }
   if (audioList.length) {
     audioList.forEach((audio, index) => {
       if (index === 0) {
@@ -211,33 +253,43 @@ export async function buildWorkflow({
           class_type: "LoadAudio",
           _meta: { title: `人声参考：${audio.label || "角色 " + (index + 1)}` },
         };
-        workflow[HYBRID].inputs[`ref_audios.ref_audio_${index}`] = [nodeId, 0];
+        workflow[REF_NODE].inputs[`ref_audios.ref_audio_${index}`] = [nodeId, 0];
       }
     });
   } else {
     delete workflow[REF_AUDIO];
-    delete workflow[HYBRID].inputs["ref_audios.ref_audio_0"];
+    delete workflow[REF_NODE].inputs["ref_audios.ref_audio_0"];
   }
 
+  // MiniMaxH3ReferenceToVideo（August 原版）没有独立 first_frame 输入：
+  // 本段精确首帧作为 ref_image_0 注入，普通参考图顺延到 ref_image_1..8。
+  let refImageOffset = 0;
   if (firstFrameRef?.filename) {
     workflow[FIRST_FRAME_LOADER] = {
       inputs: { image: firstFrameRef.filename },
       class_type: "LoadImage",
       _meta: { title: "本段精确首帧" },
     };
-    workflow[HYBRID].inputs.first_frame = [FIRST_FRAME_LOADER, 0];
-  } else {
-    delete workflow[HYBRID].inputs.first_frame;
+    workflow[REF_NODE].inputs["ref_images.ref_image_0"] = [FIRST_FRAME_LOADER, 0];
+    refImageOffset = 1;
   }
 
-  regularRefs.slice(0, 9).forEach((ref, index) => {
+  const refSlots = 9 - refImageOffset;
+  if (regularRefs.length > refSlots) {
+    const dropped = regularRefs
+      .slice(refSlots)
+      .map((ref) => ref.label || ref.filename)
+      .join("、");
+    onEvent(`参考图超出 H3 上限 ${refSlots} 个名额：${dropped} 未注入本段`);
+  }
+  regularRefs.slice(0, refSlots).forEach((ref, index) => {
     const nodeId = String(9000 + index);
     workflow[nodeId] = {
       inputs: { image: ref.filename },
       class_type: "LoadImage",
       _meta: { title: `参考图 ${index + 1}` },
     };
-    workflow[HYBRID].inputs[`ref_images.ref_image_${index}`] = [nodeId, 0];
+    workflow[REF_NODE].inputs[`ref_images.ref_image_${index + refImageOffset}`] = [nodeId, 0];
   });
 
   extraVideos.slice(0, 3).forEach((video, index) => {
@@ -265,7 +317,7 @@ export async function buildWorkflow({
       class_type: "VHS_LoadVideo",
       _meta: { title: `参考视频 ${index + 1}` },
     };
-    workflow[HYBRID].inputs[`ref_videos.ref_video_${index}`] = [nodeId, 0];
+    workflow[REF_NODE].inputs[`ref_videos.ref_video_${index}`] = [nodeId, 0];
   });
 
   if (prevVideo?.filename) {
@@ -274,9 +326,10 @@ export async function buildWorkflow({
     delete workflow[PREV_VIDEO];
     delete workflow[MOTION_CONTEXT];
     delete workflow[TRIM];
-    workflow[DRAFT_GUIDER].inputs.conditioning = [HYBRID, 0];
-    workflow[VIDEO_SAVE].inputs.images = [fastMode ? DRAFT_DECODE : "46", 0];
-    workflow[VIDEO_SAVE].inputs.audio = [fastMode ? DRAFT_DECODE_AUDIO : "47", 0];
+    workflow[DRAFT_GUIDER].inputs.conditioning = [REF_NODE, 0];
+    // 输出解码节点：极速草稿直出用草稿解码，其余（含草稿+放大直出）用精修解码节点
+    workflow[VIDEO_SAVE].inputs.images = [fastMode && !upscaleEnabled ? DRAFT_DECODE : "46", 0];
+    workflow[VIDEO_SAVE].inputs.audio = [fastMode && !upscaleEnabled ? DRAFT_DECODE_AUDIO : "47", 0];
   }
 
   // 潜空间续接：每段渲染后把采样器输出的 AV 潜空间存到固定槽位；
@@ -305,15 +358,32 @@ export async function buildWorkflow({
     workflow[MOTION_CONTEXT].inputs.context_latent = [LOAD_LATENT, 0];
   }
 
+  // 二采/放大独立开关组合：
+  // 二采开+放大开＝草稿+精修+1.5x 放大（原正片链）；二采开+放大关＝原分辨率精修；
+  // 二采关+放大开＝草稿放大直出；二采关+放大关＝极速草稿直出。
   if (fastMode) {
-    for (const nodeId of REFINE_NODES) {
+    for (const nodeId of REFINE_SAMPLING_NODES) {
       delete workflow[nodeId];
     }
-    if (prevVideo?.filename) {
-      workflow[TRIM].inputs.images = [DRAFT_DECODE, 0];
-      workflow[TRIM].inputs.audio = [DRAFT_DECODE_AUDIO, 0];
+    if (upscaleEnabled) {
+      // 草稿 + 高清放大（无精修）：精修解码改接放大后的潜空间直出
+      workflow["46"].inputs.samples = ["811", 0];
+      workflow["47"].inputs.samples = ["811", 0];
+    } else {
+      // 极速草稿直出：放大链与精修解码一并摘除
+      for (const nodeId of [...UPSCALE_CHAIN_NODES, ...REFINE_DECODE_NODES]) {
+        delete workflow[nodeId];
+      }
+      if (prevVideo?.filename) {
+        workflow[TRIM].inputs.images = [DRAFT_DECODE, 0];
+        workflow[TRIM].inputs.audio = [DRAFT_DECODE_AUDIO, 0];
+      }
+      workflow[TAIL_EXTRACTOR].inputs.images = [DRAFT_DECODE, 0];
     }
-    workflow[TAIL_EXTRACTOR].inputs.images = [DRAFT_DECODE, 0];
+  } else if (!upscaleEnabled) {
+    // 二采但不放大：旁路放大节点，精修在原分辨率进行
+    workflow["811"].inputs.video_latent = ["809", 0];
+    delete workflow["810"];
   }
 
   return workflow;

@@ -3,6 +3,12 @@ import { floorToWorld, worldToFloor, PROJ_GROUND } from "../../shared/layoutProj
 
 export const PALETTE = ["#ff5f57", "#4ea1ff", "#5ee07a", "#ffcc47", "#c17bff", "#ff9d3f"];
 export const GROUND = PROJ_GROUND;
+// 场地尺寸：默认 10m 泛化场；Block3DEditor 加载真实白膜 GLB 后按其实际包围盒设为"天花板≈3.4m"的真实跨度，
+// 人物/家具 floorToWorld 同步用该真实跨度，房间与真人尺度协调（全量真实比例），无 GLB 的场景保持默认。
+export let SCENE_GROUND = PROJ_GROUND;
+export function setSceneGround(v) {
+  SCENE_GROUND = Number(v) > 0 ? v : PROJ_GROUND;
+}
 
 export const ANCHOR_SPECS = {
   table: { size: [1.6, 0.9, 0.75], color: 0xff5f57, label: "台/桌" },
@@ -201,6 +207,7 @@ function charFacingYaw(char) {
 // 不改变绝对站立高度；baseline 反映参考图取景，不用于场景内站位）。幂等，可反复调用。
 function applySilhouette(group, sil) {
   const { head, torso, legs, arms, hitDisc } = group.userData;
+  if (!head || !torso) return; // ghost 占位无几何
   if (!sil) {
     head.scale.setScalar(1);
     torso.scale.set(1, 1, 1);
@@ -223,8 +230,35 @@ function applySilhouette(group, sil) {
   arms.forEach((arm) => arm.scale.set(fatScale, 1, fatScale));
 }
 
-export function buildMannequin(colorHex) {
+// ghost=true（无真人模型占位）：完全不创建胶囊人形几何——白色虚影或残留橙点都不该出现，
+// 否则既干扰视线又跟真人模型叠在一起。只保留一个隐性拾取圆柱＋可选中的环形标＋头顶名字，
+// 用户仍可点击选中/拖动（位置/朝向照常），真人模型就绪后由 syncCharacters 整体替换。
+export function buildMannequin(colorHex, { ghost = false } = {}) {
   const group = new THREE.Group();
+
+  const hitDisc = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.5, 0.5, 1.5, 12),
+    new THREE.MeshBasicMaterial({ visible: false }),
+  );
+  hitDisc.position.y = 0.75;
+  hitDisc.userData.charHit = true;
+  group.add(hitDisc);
+
+  const ring = new THREE.Mesh(
+    new THREE.RingGeometry(0.5, 0.62, 36),
+    new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.9, side: THREE.DoubleSide }),
+  );
+  ring.rotation.x = -Math.PI / 2;
+  ring.position.y = 0.03;
+  ring.visible = false;
+  group.add(ring);
+
+  if (ghost) {
+    // 无真人模型：只有可拾取点＋环，无任何人形几何；torso 等字段留空供 poseMannequin 防御。
+    group.userData = { hitDisc, ring };
+    return group;
+  }
+
   const color = new THREE.Color(colorHex);
   const skin = new THREE.MeshLambertMaterial({ color });
   const faceMat = new THREE.MeshBasicMaterial({ color: 0xff9500 });
@@ -262,29 +296,13 @@ export function buildMannequin(colorHex) {
   faceDot.position.set(0, 1.33, -0.12);
   group.add(faceDot);
 
-  const hitDisc = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.5, 0.5, 1.5, 12),
-    new THREE.MeshBasicMaterial({ visible: false }),
-  );
-  hitDisc.position.y = 0.75;
-  hitDisc.userData.charHit = true;
-  group.add(hitDisc);
-
-  const ring = new THREE.Mesh(
-    new THREE.RingGeometry(0.5, 0.62, 36),
-    new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.9, side: THREE.DoubleSide }),
-  );
-  ring.rotation.x = -Math.PI / 2;
-  ring.position.y = 0.03;
-  ring.visible = false;
-  group.add(ring);
-
   group.userData = { hitDisc, ring, torso, head, nose, legs, arms, faceDot };
   return group;
 }
 
 export function poseMannequin(group, char) {
   const { torso, head, nose, legs, arms, faceDot } = group.userData;
+  if (!torso) return; // ghost 占位无胶囊几何，无需摆姿势
   const lying = char.pose === "lying";
   const sitting = char.pose === "sitting";
   applySilhouette(group, char?.silhouette);
@@ -374,14 +392,17 @@ export function anchorFloor(anchor) {
 }
 
 export function worldFromPercent(x, y, h = 0) {
-  return floorToWorld(x, y, h);
+  const g = SCENE_GROUND;
+  return { x: (x / 100) * g - g / 2, y: h, z: g / 2 - (y / 100) * g };
 }
 
 export function percentFromWorld(worldX, worldZ) {
-  const floor = worldToFloor(worldX, worldZ);
+  const g = SCENE_GROUND;
+  const x = ((worldX + g / 2) / g) * 100;
+  const y = ((g / 2 - worldZ) / g) * 100;
   return {
-    x: Math.min(97, Math.max(3, floor.x)),
-    y: Math.min(97, Math.max(3, floor.y)),
+    x: Math.min(97, Math.max(3, x)),
+    y: Math.min(97, Math.max(3, y)),
   };
 }
 
@@ -410,12 +431,12 @@ export function anchorTopHeightAt(anchors, worldX, worldZ) {
 export function buildGroundGroup() {
   const groundGroup = new THREE.Group();
   const ground = new THREE.Mesh(
-    new THREE.PlaneGeometry(GROUND, GROUND),
+    new THREE.PlaneGeometry(SCENE_GROUND, SCENE_GROUND),
     new THREE.MeshLambertMaterial({ color: 0x232830 }),
   );
   ground.rotation.x = -Math.PI / 2;
   groundGroup.add(ground);
-  const grid = new THREE.GridHelper(GROUND, 20, 0x4a5568, 0x333b45);
+  const grid = new THREE.GridHelper(SCENE_GROUND, 20, 0x4a5568, 0x333b45);
   grid.position.y = 0.005;
   groundGroup.add(grid);
   return groundGroup;
@@ -444,14 +465,14 @@ export function loadBackdropSprite(scene, sceneImageUrl, { opacity = 0.3, onRead
       ? texture.image.width / texture.image.height
       : 16 / 9;
     // 背景板铺满全地板宽度并落地：左缘人物不再悬在板外，底边贴地避免"浮空墙"错觉
-    let boardWidth = GROUND + 0.4;
+    let boardWidth = SCENE_GROUND + 0.4;
     let boardHeight = boardWidth / ratio;
-    if (boardHeight > 8) {
-      boardHeight = 8;
+    if (boardHeight > SCENE_GROUND * 0.75) {
+      boardHeight = SCENE_GROUND * 0.75;
       boardWidth = boardHeight * ratio;
     }
     sprite.scale.set(boardWidth, boardHeight, 1);
-    sprite.position.set(0, boardHeight / 2, -GROUND * 0.46);
+    sprite.position.set(0, boardHeight / 2, -SCENE_GROUND * 0.46);
     sprite.renderOrder = -1;
     handle.sprite = sprite;
     scene.add(sprite);

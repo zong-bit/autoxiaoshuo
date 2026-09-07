@@ -129,7 +129,7 @@ async function findExportsOnDisk(submittedAt) {
   return found;
 }
 
-async function computeFloorStats(objPath, groundSpan = 10) {
+async function computeFloorStats(objPath, heightAnchor = 3.4) {
   const text = await fs.readFile(objPath, "utf8");
   const verts = [];
   for (const line of text.split("\n")) {
@@ -146,7 +146,8 @@ async function computeFloorStats(objPath, groundSpan = 10) {
   const spanX = Math.max(...floorPts.map((v) => v[0])) - Math.min(...floorPts.map((v) => v[0]));
   const spanZ = Math.max(...floorPts.map((v) => v[2])) - Math.min(...floorPts.map((v) => v[2]));
   const span = Math.max(spanX, spanZ, 0.001);
-  const scale = groundSpan / span;
+  // 以真实层高为锚点缩放（默认 3.4m），而非假设地面跨度
+  const scale = heightAnchor / Math.max(ys[ys.length - 1] - floorY, 0.001);
   return {
     scale,
     center: [cx, floorY, cz],
@@ -200,7 +201,8 @@ const { scale, center, stats } = await computeFloorStats(found.obj[0].fullpath);
 const objOut = outBase.endsWith(".obj") ? outBase : outBase + ".obj";
 await bakeObj(found.obj[0].fullpath, objOut, scale, center);
 const glbOut = (outBase.endsWith(".glb") ? outBase : outBase + "_tex.glb");
-await fs.copyFile(found.glb[0].fullpath, glbOut);
+// GLB 是归一化模型，必须与 OBJ 同用 scale/center 缩放到实际尺寸
+await execFileP(VENV_PY, ["W:/scripts/scale-glb.py", found.glb[0].fullpath, glbOut, ...center, String(scale)]);
 await fs.writeFile(outBase + "_tex.json", JSON.stringify({ objUrl: path.basename(objOut), glbUrl: path.basename(glbOut), transform: { scale, center }, multiView: true, ...stats }, null, 2), "utf8");
 console.log(`[trellis-mv] 完成 → ${objOut} / ${glbOut}`);
 console.log(JSON.stringify(stats, null, 2));

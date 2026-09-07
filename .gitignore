@@ -7,3 +7,25 @@ __pycache__/
 *.pyc
 *.pyo
 tmp/
+
+# 本地工具与构建产物
+Blender/
+src-tauri/target/
+.trae/
+
+# 调试临时脚本与产物
+__*.html
+scripts/_debug*
+scripts/_check*
+scripts/_render_rig*
+scripts/_inspect*
+scripts/_list*
+scripts/_m2_out.txt
+scripts/_mb_out.txt
+scripts/_ax_out.txt
+scripts/_ca_out.txt
+scripts/_em_out.txt
+scripts/_props_out.txt
+scripts/_r2_out.txt
+scripts/wmmv_scene*
+

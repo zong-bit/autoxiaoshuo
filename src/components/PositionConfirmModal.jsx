@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { CheckCircle2, CircleAlert, CircleX, Loader2, PenLine } from "lucide-react";
 import { api } from "../api.js";
+import { mediaUrl } from "../lib/url.js";
 import BlockingEditor from "./BlockingEditor.jsx";
 
 function PositionConfirmCard({ job, awaiting, images, onDone }) {
@@ -55,7 +56,7 @@ function PositionConfirmCard({ job, awaiting, images, onDone }) {
         </div>
         <div className="position-confirm-body">
           {positionImage ? (
-            <img src={positionImage.url} alt={positionImage.label || "位置关系图"} />
+            <img src={mediaUrl(positionImage.url)} alt={positionImage.label || "位置关系图"} />
           ) : (
             <div className="empty-state small">
               位置图已被删除。可删除任务重跑，或直接选择「跳过位置图」继续生成。
@@ -88,7 +89,7 @@ function PositionConfirmCard({ job, awaiting, images, onDone }) {
                 <details className="position-confirm-annotated">
                   <summary>对照：预期站位标注图</summary>
                   <img
-                    src={images.find((item) => item.id === positionImage.blockingAnnotatedImageId).url}
+                    src={mediaUrl(images.find((item) => item.id === positionImage.blockingAnnotatedImageId).url)}
                     alt="站位标注底图"
                   />
                 </details>

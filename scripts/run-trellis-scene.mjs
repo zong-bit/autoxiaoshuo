@@ -8,7 +8,7 @@ import path from "node:path";
 import os from "node:os";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { transformGlbFile, analyzeSceneTransform, glbVertices } from "./glb-transform.mjs";
+import { transformGlbFile, analyzeSceneTransform, glbVertices, smoothNormalsGlbFile } from "./glb-transform.mjs";
 
 const execFileP = promisify(execFile);
 const COMFY = process.env.TRELLIS_COMFY_URL || "http://127.0.0.1:8288";
@@ -191,7 +191,9 @@ const stats = await normalizeObj(objPath, objPath);
 {
   const t = analyzeSceneTransform(glbVertices(await fs.readFile(glbPath)), 10);
   await transformGlbFile(glbPath, t.center, t.scale);
-  console.log(`[trellis] GLB 已烘焙归一化：span=${t.spanMeters}m height=${t.heightMeters}m`);
+  // 就地补写平滑法线（面板/桌面等平坦表面不再呈破碎颗粒），产线直接产出"整平"GLB
+  await smoothNormalsGlbFile(glbPath);
+  console.log(`[trellis] GLB 已烘焙归一化＋平滑法线：span=${t.spanMeters}m height=${t.heightMeters}m`);
 }
 await fs.writeFile(outBase + "_tex.json", JSON.stringify({ objUrl: path.basename(objPath), glbUrl: path.basename(glbPath), ...stats }, null, 2), "utf8");
 console.log(`[trellis] 归一化完成 → ${objPath} / ${glbPath}`);

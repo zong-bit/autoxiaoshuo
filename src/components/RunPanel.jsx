@@ -17,7 +17,10 @@ import {
 const EVENT_ICON = {
   status: <CheckCircle2 size={14} />,
   segmenting: <Layers size={14} />,
+  segmenting_progress: <Loader2 size={14} />,
   segmented: <Layers size={14} />,
+  screenplay: <Layers size={14} />,
+  dialogue_attribution: <WandSparkles size={14} />,
   enriching: <WandSparkles size={14} />,
   asset_generating: <WandSparkles size={14} />,
   asset_generated: <CheckCircle2 size={14} />,
@@ -35,11 +38,31 @@ const EVENT_ICON = {
   tail_retry: <RefreshCw size={14} />,
   tail_repairing: <Loader2 size={14} />,
   tail_repaired: <CheckCircle2 size={14} />,
+  process_checking: <Loader2 size={14} />,
+  relation_anchor: <Layers size={14} />,
+  chains_planned: <Layers size={14} />,
   auto_backtrack: <RefreshCw size={14} />,
   auto_reroll: <RefreshCw size={14} />,
   warning: <CircleAlert size={14} />,
   error: <CircleAlert size={14} />,
 };
+
+// 这些事件代表流水线各阶段正在处理中，用于顶部“当前阶段”提示
+const PHASE_EVENT_TYPES = new Set([
+  "segmenting_progress",
+  "dialogue_attribution",
+  "enriching",
+  "expanding",
+  "expanding_progress",
+  "asset_generating",
+  "process_checking",
+  "tail_checking",
+  "tail_repairing",
+  "tail_retry",
+  "segment_started",
+  "comfy_started",
+  "comfy_progress",
+]);
 
 function relativeTime(iso, now = Date.now()) {
   const time = new Date(iso).getTime();
@@ -48,6 +71,16 @@ function relativeTime(iso, now = Date.now()) {
   if (seconds < 60) return `${seconds} 秒前`;
   if (seconds < 3600) return `${Math.round(seconds / 60)} 分钟前`;
   return new Date(iso).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+}
+
+// 每条日志自己驱动秒级刷新，避免整面板每秒重渲染。
+function LogTime({ iso }) {
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    const timer = setInterval(() => setTick((value) => value + 1), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  return <span className="log-time">{relativeTime(iso)}</span>;
 }
 
 function PromptBox({ icon, title, text, constraintsLength = 0 }) {
@@ -99,6 +132,7 @@ export default function RunPanel({
   hqExporting,
   manualPrompt,
   manualPromptConstraintsLength,
+  readOnly = false,
 }) {
   const [useLastFrame, setUseLastFrame] = useState(true);
   const [fullAuto, setFullAuto] = useState(
@@ -116,15 +150,9 @@ export default function RunPanel({
   });
   const [startIndex, setStartIndex] = useState(0);
   const [logExpanded, setLogExpanded] = useState(true);
-  const [now, setNow] = useState(() => Date.now());
   const logListRef = useRef(null);
   const logStickRef = useRef(true);
   const eventsCount = job?.events?.length || 0;
-
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, []);
 
   useEffect(() => {
     const el = logListRef.current;
@@ -144,6 +172,13 @@ export default function RunPanel({
   const isRunning = generating || job?.status === "running";
   const running = isRunning;
   const prompt = job?.currentPrompt || job?.results?.at(-1)?.prompt || "";
+  // 当前阶段：优先用后端进度详情（分段批/台词归属/导演细化/容量检测/渲染第 X 段…），
+  // 缺失时回退到最近一条阶段事件，保证分段阶段不再黑盒
+  const phaseDetail = job?.progress?.detail || "";
+  const phaseEvent = [...(job?.events || [])]
+    .reverse()
+    .find((event) => PHASE_EVENT_TYPES.has(event.type));
+  const currentPhase = phaseDetail || phaseEvent?.message || "";
 
   const startAll = () => {
     const selected = Number(startIndex) || 0;
@@ -334,14 +369,14 @@ export default function RunPanel({
                   defaultDuration: settings?.generation?.defaultDuration || 10,
                 })
               }
-              disabled={!actionRefFile || running}
+              disabled={readOnly || !actionRefFile || running}
               title="独立入口：跳过剧本分段/台词归属/导演细化，直接用原始参考视频按默认时长自动切段，每段注入完整视频片段 + 提取音轨作为动作/运镜/音频参考"
             >
               <Play size={15} />
               🎬 动作迁移生成（自动切段）
             </button>
           ) : (
-            <button className="primary-button wide" onClick={startAll} disabled={!story.trim() || running}>
+            <button className="primary-button wide" onClick={startAll} disabled={readOnly || !story.trim() || running}>
               <Play size={15} />
               分段并连续生成
             </button>
@@ -350,7 +385,7 @@ export default function RunPanel({
             <button
               className="secondary-button"
               onClick={startAll}
-              disabled={!segments.length || running}
+              disabled={readOnly || !segments.length || running}
             >
               <RefreshCw size={14} />
               从选中段续跑
@@ -360,7 +395,7 @@ export default function RunPanel({
             <button
               className="secondary-button hq-export-button"
               onClick={() => onHqExport(job)}
-              disabled={running || hqExporting || !job?.results?.length}
+              disabled={readOnly || running || hqExporting || !job?.results?.length}
               title="完全复用本任务已验证的提示词、参考图和音色参考，跳过所有 LLM 环节，用草稿+精修双采样直接重渲高清版本；已通过验证的极速草稿会作为运镜参考传入（跟随机位与运镜，画质按正片渲染）；多台渲染节点会自动并发"
             >
               <Sparkles size={14} />
@@ -384,9 +419,15 @@ export default function RunPanel({
               />
             </div>
             <div className="progress-meta">
-              <span>{job.currentSegmentIndex != null ? `当前：第 ${job.currentSegmentIndex + 1} 段` : "准备中"}</span>
+              <span>{job.currentSegmentIndex != null ? `当前：第 ${job.currentSegmentIndex + 1} 段` : currentPhase || "准备中"}</span>
               <span>{job.error ? "已中断" : job.status}</span>
             </div>
+            {running && currentPhase && (
+              <div className="progress-phase">
+                <Loader2 size={13} className="spin" />
+                <span>{currentPhase}</span>
+              </div>
+            )}
           </div>
         )}
 
@@ -418,7 +459,7 @@ export default function RunPanel({
         )}
 
         {!running && !jobId && (
-          <button className="secondary-button wide" onClick={onPrompt} disabled={!story.trim()}>
+          <button className="secondary-button wide" onClick={onPrompt} disabled={readOnly || !story.trim()}>
             <WandSparkles size={14} />
             仅生成当前段提示词
           </button>
@@ -455,7 +496,7 @@ export default function RunPanel({
                   <div className={`log-line ${event.type}`} key={`${event.at}-${index}`}>
                     <span className="log-icon">{EVENT_ICON[event.type] || <Layers size={14} />}</span>
                     <span className="log-message">{event.message}</span>
-                    <span className="log-time">{relativeTime(event.at, now)}</span>
+                    <LogTime iso={event.at} />
                   </div>
                 ))}
               </div>

@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
-import { Settings2, Save, Plug, Bot, Radio, Cpu, FolderOpen, Mic, Trash2, Timer, Upload, Clapperboard, Crop, Server, Plus, Image } from "lucide-react";
+import { Settings2, Save, Plug, Bot, Radio, Cpu, FolderOpen, Mic, Trash2, Timer, Upload, Crop, Server, Plus, Image, Layers } from "lucide-react";
 import DirectoryPickerModal from "./DirectoryPickerModal.jsx";
 import { api } from "../api.js";
+import { mediaUrl, getServerBase, setServerBase, getAdminKey, setAdminKey } from "../lib/url.js";
 
 const DURATION_PRESETS = [5, 8, 10, 12, 15];
 
@@ -44,6 +45,14 @@ export default function SettingsPanel({ settings, status, onSave, onCheck, savin
   const [profiles, setProfiles] = useState([]);
   const [profileBusy, setProfileBusy] = useState("");
   const [profileMsg, setProfileMsg] = useState("");
+  // H3 视频工作流模板列表（正式模板＋极速验证模板候选）
+  const [videoTemplates, setVideoTemplates] = useState([]);
+  // 设置分类 Tab
+  const [activeTab, setActiveTab] = useState("core");
+  // 后端服务器地址（Tauri/远程连接用，存 localStorage，留空＝同源）
+  const [serverBase, setServerBaseInput] = useState(() => getServerBase());
+  // 管理密钥（本机）：填了＝操作模式，不填＝浏览模式（只读）
+  const [adminKey, setAdminKeyInput] = useState(() => getAdminKey());
 
   useEffect(() => {
     setDraft(settings);
@@ -58,6 +67,10 @@ export default function SettingsPanel({ settings, status, onSave, onCheck, savin
       .listSettingsProfiles()
       .then((payload) => setProfiles(payload.profiles || []))
       .catch(() => setProfiles([]));
+    api
+      .listVideoTemplates()
+      .then((payload) => setVideoTemplates(payload.templates || []))
+      .catch(() => setVideoTemplates([]));
   }, []);
 
   const refreshProfiles = (list) =>
@@ -209,6 +222,15 @@ export default function SettingsPanel({ settings, status, onSave, onCheck, savin
   const positionModeValue = draft.generation?.positionMode || "draftFrame";
   const draftMpValue = Number(draft.generation?.draftMegapixels) || 0.4;
   const finalMpValue = Number(draft.generation?.finalMegapixels) || 0.9;
+  const relationAnchorOn = Boolean(draft.generation?.relationAnchor);
+
+  const SETTINGS_TABS = [
+    { key: "core", label: "核心" },
+    { key: "llm", label: "大模型" },
+    { key: "compute", label: "算力节点" },
+    { key: "strategy", label: "生成策略" },
+    { key: "agent", label: "总控Agent" },
+  ];
 
   return (
     <section className="panel">
@@ -221,6 +243,18 @@ export default function SettingsPanel({ settings, status, onSave, onCheck, savin
       </div>
 
       <div className="panel-body settings-body">
+        <div className="settings-tabs" role="tablist">
+          {SETTINGS_TABS.map((tab) => (
+            <button
+              type="button"
+              key={tab.key}
+              className={`settings-tab${activeTab === tab.key ? " active" : ""}`}
+              onClick={() => setActiveTab(tab.key)}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
         <div className="settings-profiles-bar">
           <label className="profile-label">配置档</label>
           <select
@@ -269,6 +303,8 @@ export default function SettingsPanel({ settings, status, onSave, onCheck, savin
           {profileMsg && <span className="profile-msg">{profileMsg}</span>}
         </div>
 
+        {activeTab === "core" && (
+          <div className="settings-tab-content">
         <div className="toggle-row">
           <div>
             <strong>演示模式</strong>
@@ -286,18 +322,78 @@ export default function SettingsPanel({ settings, status, onSave, onCheck, savin
 
         <fieldset className="settings-group core-group">
           <legend>
+            <Server size={14} />
+            后端连接（Tauri / 远程）
+          </legend>
+          <label className="field-row">
+            <span>服务器地址</span>
+            <input
+              className="text-input"
+              type="text"
+              placeholder="留空＝当前页面同源；远程填 http://IP:8787"
+              value={serverBase}
+              onChange={(event) => {
+                const value = event.target.value;
+                setServerBaseInput(value);
+                setServerBase(value);
+              }}
+            />
+          </label>
+          <label className="field-row">
+            <span>管理密钥</span>
+            <input
+              className="text-input"
+              type="password"
+              placeholder="填了＝操作模式；留空＝浏览模式（只读）"
+              value={adminKey}
+              onChange={(event) => {
+                const value = event.target.value;
+                setAdminKeyInput(value);
+                setAdminKey(value);
+              }}
+            />
+          </label>
+          <span className="nested-hint">
+            服务器地址与管理密钥都保存在本机。密钥需与后端 data/settings.json 里 access.adminKey 一致：
+            填对＝操作模式（可建/删/跑任务）；留空或不匹配＝浏览模式（只能看已生成视频与下载）。
+            改动后刷新页面生效。
+          </span>
+        </fieldset>
+
+        <fieldset className="settings-group core-group">
+          <legend>
             <Timer size={14} />
             视频生成核心参数
           </legend>
 
           <div className="quality-mode">
-            <div className="quality-mode-cards">
-              <button type="button" className="quality-card active">
-                <Clapperboard size={18} />
-                <strong>正片模式</strong>
-                <span>草稿 + 精修双采样</span>
-                <em>融合模型 20 步草稿 + Sigma 精修 · 成片质量最佳</em>
-              </button>
+            <div className="toggle-row">
+              <div>
+                <strong>精修二采</strong>
+                <span>草稿 + 精修双采样（慢，画质最佳）；关闭时为草稿直出（快）</span>
+              </div>
+              <label className="switch">
+                <input
+                  type="checkbox"
+                  checked={draft.generation?.quality === "final"}
+                  onChange={(event) => set("generation", "quality", event.target.checked ? "final" : "fast")}
+                />
+                <span />
+              </label>
+            </div>
+            <div className="toggle-row">
+              <div>
+                <strong>高清放大</strong>
+                <span>潜空间 3D 放大 1.5x（独立于二采）；二采开启时精修前放大，关闭时草稿放大直出</span>
+              </div>
+              <label className="switch">
+                <input
+                  type="checkbox"
+                  checked={Boolean(draft.generation?.upscale)}
+                  onChange={(event) => set("generation", "upscale", event.target.checked)}
+                />
+                <span />
+              </label>
             </div>
           </div>
 
@@ -472,7 +568,7 @@ export default function SettingsPanel({ settings, status, onSave, onCheck, savin
                         }
                       }}
                     />
-                    <audio className="voice-ref-audio" controls preload="none" src={asset.url} />
+                    <audio className="voice-ref-audio" controls preload="none" src={mediaUrl(asset.url)} />
                     <button
                       type="button"
                       className="danger-button"
@@ -519,6 +615,121 @@ export default function SettingsPanel({ settings, status, onSave, onCheck, savin
           </div>
         </fieldset>
 
+        <fieldset className="settings-group">
+          <legend>
+            <Layers size={14} />
+            位置关系与渲染流程
+          </legend>
+          <div className="toggle-row">
+            <div>
+              <strong>位置关系方案（二选一）</strong>
+              <span>
+                图片记忆开启时自动跳过整条 TRELLIS 3D 白膜链（场景重建＋人物模型＋确认门）；关闭时走 3D 白膜建模
+              </span>
+            </div>
+            <div className="mode-toggle" role="tablist">
+              <button
+                type="button"
+                className={`mode-toggle-btn${relationAnchorOn ? "" : " active"}`}
+                onClick={() => set("generation", "relationAnchor", false)}
+              >
+                3D 白膜
+              </button>
+              <button
+                type="button"
+                className={`mode-toggle-btn${relationAnchorOn ? " active" : ""}`}
+                onClick={() => set("generation", "relationAnchor", true)}
+              >
+                图片记忆
+              </button>
+            </div>
+          </div>
+          <div className="toggle-row">
+            <div>
+              <strong>极速验证 + 正片</strong>
+              <span>每段先用极速工作流渲染验证版，vLLM 校验通过后再按正式档位生成正片；校验不通过只重试极速验证，不浪费正式渲染。验证链与正式链独立</span>
+            </div>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={Boolean(draft.generation?.fastValidate)}
+                onChange={(event) => set("generation", "fastValidate", event.target.checked)}
+              />
+              <span />
+            </label>
+          </div>
+          {draft.generation?.fastValidate && (
+            <div className="nested-options">
+              <label className="field-row">
+                <span>验证模板</span>
+                <select
+                  className="select"
+                  value={draft.generation?.validateTemplate || ""}
+                  onChange={(event) => set("generation", "validateTemplate", event.target.value)}
+                >
+                  <option value="">默认（正式模板＋极速参数）</option>
+                  {videoTemplates
+                    .filter((name) => name !== "minimax_h3_hybrid")
+                    .map((name) => (
+                      <option key={name} value={name}>
+                        {name}
+                      </option>
+                    ))}
+                </select>
+              </label>
+              <span className="nested-hint">验证模板需与正式模板同节点结构（基于 minimax_h3_hybrid.json 改参数/LoRA 的快模板），放入 server/templates/ 后刷新本页生效</span>
+              <label className="field-row">
+                <span>验证节点</span>
+                <select
+                  className="select"
+                  value={draft.generation?.validateWorker || ""}
+                  onChange={(event) => set("generation", "validateWorker", event.target.value)}
+                >
+                  <option value="">跟随当前链节点（与正片同机）</option>
+                  <option value="主渲染节点">主渲染节点</option>
+                  {(settings?.comfyui?.nodes || [])
+                    .filter((node) => node?.baseUrl && node.enabled !== false)
+                    .map((node) => (
+                      <option key={node.baseUrl} value={String(node.name || "").trim() || node.baseUrl}>
+                        {String(node.name || "").trim() || node.baseUrl}
+                      </option>
+                    ))}
+                </select>
+              </label>
+              <span className="nested-hint">两台机器分工：验证渲染固定提交到「验证节点」，正片仍走场景链节点池；验证机空闲后会自动被池子选中跑新场景正片。多链并发需把两台机器都加入「并发渲染节点」</span>
+              <label className="field-row">
+                <span>验证步数</span>
+                <input
+                  className="text-input"
+                  type="number"
+                  min={1}
+                  max={30}
+                  step={1}
+                  value={draft.generation?.validateSteps ?? 2}
+                  onChange={(event) => set("generation", "validateSteps", Number(event.target.value))}
+                />
+              </label>
+              <label className="field-row">
+                <span>验证分辨率</span>
+                <input
+                  className="text-input"
+                  type="number"
+                  min={0.25}
+                  max={1.6}
+                  step={0.05}
+                  value={draft.generation?.validateMegapixels ?? 0.25}
+                  onChange={(event) => set("generation", "validateMegapixels", Number(event.target.value))}
+                />
+              </label>
+              <span className="nested-hint">步数越低越快但动作可能不完整；分辨率越低越快但视觉校验（抽帧 960px）识别变弱，建议不低于 0.25</span>
+            </div>
+          )}
+        </fieldset>
+          </div>
+        )}
+
+        {activeTab === "llm" && (
+          <div className="settings-tab-content">
         <fieldset disabled={draft.app?.demoMode} className="settings-group">
           <legend>
             <Bot size={14} />
@@ -710,7 +921,11 @@ export default function SettingsPanel({ settings, status, onSave, onCheck, savin
             </span>
           </div>
         </fieldset>
+          </div>
+        )}
 
+        {activeTab === "compute" && (
+          <div className="settings-tab-content">
         <fieldset disabled={draft.app?.demoMode} className="settings-group">
           <legend>
             <Cpu size={14} />
@@ -864,117 +1079,278 @@ export default function SettingsPanel({ settings, status, onSave, onCheck, savin
             </span>
           </div>
         </fieldset>
+          </div>
+        )}
 
+        {activeTab === "strategy" && (
+          <div className="settings-tab-content">
         <fieldset className="settings-group">
           <legend>
             <Radio size={14} />
             生成策略
           </legend>
-          <div className="two-col">
+          <div className="settings-subgroup">
+            <span className="settings-subgroup-title">资源与输出</span>
+            <div className="two-col">
+              <label className="field-label">
+                生成时参考图上限
+                <input
+                  className="number-input wide"
+                  type="number"
+                  min={1}
+                  max={9}
+                  value={draft.generation?.maxRefImages ?? 9}
+                  onChange={(event) => set("generation", "maxRefImages", Number(event.target.value))}
+                />
+              </label>
+            </div>
             <label className="field-label">
-              生成时参考图上限
-              <input
-                className="number-input wide"
-                type="number"
-                min={1}
-                max={9}
-                value={draft.generation?.maxRefImages ?? 9}
-                onChange={(event) => set("generation", "maxRefImages", Number(event.target.value))}
-              />
+              输出目录
+              <div className="output-dir-row">
+                <input
+                  className="text-input"
+                  value={draft.generation?.outputDir || ""}
+                  placeholder="留空则保存到 data/output"
+                  onChange={(event) => set("generation", "outputDir", event.target.value)}
+                />
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => setDirPickerOpen(true)}
+                >
+                  <FolderOpen size={14} />
+                  选择…
+                </button>
+              </div>
             </label>
           </div>
-          <label className="field-label">
-            输出目录
-            <div className="output-dir-row">
+
+          <div className="settings-subgroup">
+            <span className="settings-subgroup-title">画面连续性与尾帧</span>
+            <label className="check-row">
               <input
-                className="text-input"
-                value={draft.generation?.outputDir || ""}
-                placeholder="留空则保存到 data/output"
-                onChange={(event) => set("generation", "outputDir", event.target.value)}
+                type="checkbox"
+                checked={Boolean(draft.generation?.useLastFrame)}
+                onChange={(event) => set("generation", "useLastFrame", event.target.checked)}
               />
-              <button
-                type="button"
-                className="secondary-button"
-                onClick={() => setDirPickerOpen(true)}
-              >
-                <FolderOpen size={14} />
-                选择…
-              </button>
-            </div>
-          </label>
-          <label className="check-row">
-            <input
-              type="checkbox"
-              checked={Boolean(draft.generation?.useLastFrame)}
-              onChange={(event) => set("generation", "useLastFrame", event.target.checked)}
-            />
-            <span>自动回传尾帧，作为下一段连续性参考（不是结尾帧）</span>
-          </label>
-          <label className="check-row">
-            <input
-              type="checkbox"
-              checked={Boolean(draft.generation?.autoGenerateMissingAssets)}
-              onChange={(event) => set("generation", "autoGenerateMissingAssets", event.target.checked)}
-            />
-            <span>分段后自动生成缺失角色/场景，并加入参考图</span>
-          </label>
-          <label className="check-row">
-            <input
-              type="checkbox"
-              checked={Boolean(draft.generation?.autoOpeningFrame)}
-              onChange={(event) => set("generation", "autoOpeningFrame", event.target.checked)}
-            />
-            <span>第一段无上传起始帧时，自动用场景+人物参考图合成开局首帧（定死人物位置，避免首段位置漂移）</span>
-          </label>
-          <label className="check-row">
-            <input
-              type="checkbox"
-              checked={draft.generation?.positionManualConfirm !== false}
-              onChange={(event) => set("generation", "positionManualConfirm", event.target.checked)}
-            />
-            <span>位置图人工确认：合成后暂停任务等你确认（可编辑布局重新合成），确认前不生成视频；确认过的图下次同布局直接复用</span>
-          </label>
-          <label className="check-row">
-            <input
-              type="checkbox"
-              checked={draft.generation?.dialogueLLMAttribution !== false}
-              onChange={(event) => set("generation", "dialogueLLMAttribution", event.target.checked)}
-            />
-            <span>台词归属 LLM 整体校验：分段后用大模型结合上下文确认每句台词的说话人（识别神秘声音/电话/画外音，剔除落款招牌等非台词），正则识别仅作兜底</span>
-          </label>
-          <label className="check-row">
-            <input
-              type="checkbox"
-              checked={Boolean(draft.generation?.hqCameraRef)}
-              onChange={(event) => set("generation", "hqCameraRef", event.target.checked)}
-            />
-            <span>高清直出时，把已通过验证的极速草稿视频作为运镜参考传入（跟随草稿机位与运镜，画质仍按正片渲染；在源任务目录放 camera_seg_NN.mp4 可手动指定运镜参考）</span>
-          </label>
-          <label className="check-row">
-            <input
-              type="checkbox"
-              checked={Boolean(draft.generation?.autoRepairTailFrame)}
-              onChange={(event) => set("generation", "autoRepairTailFrame", event.target.checked)}
-            />
-            <span>每段生成后自动修复并高清放大尾帧</span>
-          </label>
-          <label className="check-row">
-            <input
-              type="checkbox"
-              checked={Boolean(draft.generation?.technicalQc ?? true)}
-              onChange={(event) => set("generation", "technicalQc", event.target.checked)}
-            />
-            <span>技术质检：每段成片自动检查时长、音轨、首中末帧黑屏/纯色死画面，不通过自动重试（草稿与高清直出都生效，纯本地检测不消耗视觉模型）</span>
-          </label>
-          <label className="check-row">
-            <input
-              type="checkbox"
-              checked={Boolean(draft.generation?.validateTailFrame)}
-              onChange={(event) => set("generation", "validateTailFrame", event.target.checked)}
-            />
-            <span>生成后校验尾帧逻辑，通过后再修复并传给下一段</span>
-          </label>
+              <span>自动回传尾帧，作为下一段连续性参考（不是结尾帧）</span>
+            </label>
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={Boolean(draft.generation?.hqCameraRef)}
+                onChange={(event) => set("generation", "hqCameraRef", event.target.checked)}
+              />
+              <span>高清直出时，把已通过验证的极速草稿视频作为运镜参考传入（跟随草稿机位与运镜，画质仍按正片渲染；在源任务目录放 camera_seg_NN.mp4 可手动指定运镜参考）</span>
+            </label>
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={Boolean(draft.generation?.autoRepairTailFrame)}
+                onChange={(event) => set("generation", "autoRepairTailFrame", event.target.checked)}
+              />
+              <span>每段生成后自动修复并高清放大尾帧</span>
+            </label>
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={Boolean(draft.generation?.validateTailFrame)}
+                onChange={(event) => set("generation", "validateTailFrame", event.target.checked)}
+              />
+              <span>生成后校验尾帧逻辑，通过后再修复并传给下一段</span>
+            </label>
+          </div>
+
+          <div className="settings-subgroup">
+            <span className="settings-subgroup-title">自动生成与人工介入</span>
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={Boolean(draft.generation?.autoGenerateMissingAssets)}
+                onChange={(event) => set("generation", "autoGenerateMissingAssets", event.target.checked)}
+              />
+              <span>分段后自动生成缺失角色/场景，并加入参考图</span>
+            </label>
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={Boolean(draft.generation?.autoOpeningFrame)}
+                onChange={(event) => set("generation", "autoOpeningFrame", event.target.checked)}
+              />
+              <span>第一段无上传起始帧时，自动用场景+人物参考图合成开局首帧（定死人物位置，避免首段位置漂移）</span>
+            </label>
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={draft.generation?.positionManualConfirm !== false}
+                onChange={(event) => set("generation", "positionManualConfirm", event.target.checked)}
+              />
+              <span>位置图人工确认：合成后暂停任务等你确认（可编辑布局重新合成），确认前不生成视频；确认过的图下次同布局直接复用</span>
+            </label>
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={draft.generation?.dialogueLLMAttribution !== false}
+                onChange={(event) => set("generation", "dialogueLLMAttribution", event.target.checked)}
+              />
+              <span>台词归属 LLM 整体校验：分段后用大模型结合上下文确认每句台词的说话人（识别神秘声音/电话/画外音，剔除落款招牌等非台词），正则识别仅作兜底</span>
+            </label>
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={Boolean(draft.generation?.technicalQc ?? true)}
+                onChange={(event) => set("generation", "technicalQc", event.target.checked)}
+              />
+              <span>技术质检：每段成片自动检查时长、音轨、首中末帧黑屏/纯色死画面，不通过自动重试（草稿与高清直出都生效，纯本地检测不消耗视觉模型）</span>
+            </label>
+          </div>
         </fieldset>
+          </div>
+        )}
+
+        {activeTab === "agent" && (
+          <div className="settings-tab-content">
+        <fieldset className="settings-fieldset">
+          <legend>总控 Agent（总导演）</legend>
+          <span className="nested-hint">
+            任务级长上下文助手：平时零消耗（惰性），只在「你主动对话」或「位置图连做多版不过 / 极速验证反复不过」
+            两个卡壳点自动求助时激活。模型走独立云端入口（OpenAI 兼容），与本地 vLLM 完全隔离。它只能修改作品内容
+            （H3 提示词 / 剧本原文 / 分段 / 布局 / 校验方向）；发现系统提示词或系统规则有问题时只报告给你，不会自动改动。
+            总控也解决不了时任务会停止并播放警报音。
+          </span>
+          <label className="check-row">
+            <input
+              type="checkbox"
+              checked={Boolean(draft.agent?.enabled)}
+              onChange={(event) => set("agent", "enabled", event.target.checked)}
+            />
+            <span>启用总控 Agent</span>
+          </label>
+          {draft.agent?.enabled && (
+            <div className="nested-options">
+              <label className="field-row">
+                <span>云端模型地址</span>
+                <input
+                  className="text-input"
+                  type="text"
+                  placeholder="https://api.openai.com/v1"
+                  value={draft.agent?.baseUrl || ""}
+                  onChange={(event) => set("agent", "baseUrl", event.target.value)}
+                />
+              </label>
+              <label className="field-row">
+                <span>模型名</span>
+                <input
+                  className="text-input"
+                  type="text"
+                  placeholder="gpt-4.1"
+                  value={draft.agent?.model || ""}
+                  onChange={(event) => set("agent", "model", event.target.value)}
+                />
+              </label>
+              <label className="field-row">
+                <span>API Key</span>
+                <input
+                  className="text-input"
+                  type="password"
+                  placeholder="sk-..."
+                  value={draft.agent?.apiKey || ""}
+                  onChange={(event) => set("agent", "apiKey", event.target.value)}
+                />
+              </label>
+              <label className="field-row">
+                <span>单次回复上限（token）</span>
+                <input
+                  className="text-input"
+                  type="number"
+                  min={256}
+                  max={8192}
+                  step={128}
+                  value={draft.agent?.maxTokens ?? 2048}
+                  onChange={(event) => set("agent", "maxTokens", Number(event.target.value))}
+                />
+              </label>
+              <label className="field-row">
+                <span>对话原文保留轮数</span>
+                <input
+                  className="text-input"
+                  type="number"
+                  min={2}
+                  max={30}
+                  step={1}
+                  value={draft.agent?.dialogueRetention ?? 6}
+                  onChange={(event) => set("agent", "dialogueRetention", Number(event.target.value))}
+                />
+              </label>
+              <span className="nested-hint">
+                1 轮＝你问一句＋总导演答一句。对话超过这个轮数后自动压缩：最早的几轮压成滚动摘要（上限见下），
+                原文只保留最近 2 轮——任务上下文总量可配置、可预期
+              </span>
+              <label className="field-row">
+                <span>最大上下文窗口（K 字）</span>
+                <input
+                  className="text-input"
+                  type="number"
+                  min={2}
+                  max={100}
+                  step={1}
+                  value={Math.round((draft.agent?.maxContextChars ?? 12000) / 1000)}
+                  onChange={(event) => set("agent", "maxContextChars", Math.round(Number(event.target.value)) * 1000)}
+                />
+              </label>
+              <span className="nested-hint">
+                摘要＋原文＋附图估算总字数超过这个值时强制压缩（优先于轮数触发）。单位是字符，1K＝1000 字；
+                模型标称的 128k/256k 是 token 窗口，中文约 1 字≈1 token，两者大致对应。附图按每张约 2K 字当量计入
+              </span>
+              <label className="field-row">
+                <span>滚动摘要字数上限</span>
+                <input
+                  className="text-input"
+                  type="number"
+                  min={500}
+                  max={20000}
+                  step={500}
+                  value={draft.agent?.summaryMaxChars ?? 4000}
+                  onChange={(event) => set("agent", "summaryMaxChars", Number(event.target.value))}
+                />
+              </label>
+              <label className="field-row">
+                <span>注入下游指令块字数上限</span>
+                <input
+                  className="text-input"
+                  type="number"
+                  min={200}
+                  max={8000}
+                  step={200}
+                  value={draft.agent?.directivesMaxChars ?? 1200}
+                  onChange={(event) => set("agent", "directivesMaxChars", Number(event.target.value))}
+                />
+              </label>
+              <label className="field-row">
+                <span>每次对话最多带图数</span>
+                <input
+                  className="text-input"
+                  type="number"
+                  min={0}
+                  max={9}
+                  step={1}
+                  value={draft.agent?.maxImages ?? 4}
+                  onChange={(event) => set("agent", "maxImages", Number(event.target.value))}
+                />
+              </label>
+              <label className="check-row">
+                <input
+                  type="checkbox"
+                  checked={Boolean(draft.agent?.consultOnFallback ?? true)}
+                  onChange={(event) => set("agent", "consultOnFallback", event.target.checked)}
+                />
+                <span>两个卡壳点自动求助总控（关闭后仅手动对话）</span>
+              </label>
+            </div>
+          )}
+        </fieldset>
+          </div>
+        )}
 
         <div className="settings-actions">
           <button className="primary-button" onClick={save} disabled={saving}>

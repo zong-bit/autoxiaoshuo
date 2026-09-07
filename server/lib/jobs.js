@@ -17,6 +17,7 @@ import {
   dialogueModeOf,
 } from "./text.js";
 import { chatJson, chatJsonLogic, cancelActiveLlmRequests } from "./llm.js";
+import * as agent from "./agent.js";
 import {
   segmentationSystem,
   segmentationUser,
@@ -35,7 +36,7 @@ import { extractProcessFrames, cleanupProcessFrames } from "./frames.js";
 import { listAudioAssets, AUDIO_UPLOADS_DIR } from "./audioStore.js";
 import { normalizeImagePrompts } from "./imagePrompts.js";
 import { expandSegments } from "./expansion.js";
-import { parseScreenplay } from "./screenplay.js";
+import { parseScreenplay, detectScreenplay } from "./screenplay.js";
 import { runImageWorkflow, repairTailFrameFile, imageNodeCountFor } from "./imageWorkflows.js";
 import { addImage, removeImage, updateImage } from "./store.js";
 import { extractGlobalNotes, isFreeCameraMode } from "./notes.js";
@@ -60,7 +61,7 @@ import {
   runPositionSynthesis,
   judgePositionCandidates,
 } from "./positionImage.js";
-import { ensureTrellisScene, ensureTrellisCharacter } from "./trellis.js";
+import { ensureTrellisScene, ensureTrellisCharacter, ensureCharacterRig } from "./trellis.js";
 import { runTechnicalQc, extractVideoFrame, splitVideoSegment, extractAudioFromVideo, probeVideo } from "./qc.js";
 
 function sleep(ms) {
@@ -160,7 +161,12 @@ const PERSIST_FIELDS = [
   "awaitingWhiteMembraneConfirms",
   "lastFramePath", "lastFrameFileUrl", "lastVideoPath", "lastVideoFileUrl",
   "progress", "error", "cancelled", "voiceRefComfyNames", "comfyProgress",
+  "agentState", "agentStopped",
 ];
+
+// 视觉模型单次调用最多携带的图片张数：抽帧校验预留 4 张给上下文/参考图，
+// 剩余额度按每秒 1 帧给到本段过程帧（15s 段最多 15 帧）。
+const MAX_VISION_IMAGES = 24;
 
 const CAMERA_REF_EXTENSIONS = [".mp4", ".mov", ".webm", ".avi", ".mkv"];
 
@@ -429,6 +435,102 @@ function syncDialogueFields(segment, castNames) {
   };
 }
 
+function segmentUnitCount(segment) {
+  if (!segment) return 0;
+  const start = Number(segment.startUnit);
+  const end = Number(segment.endUnit);
+  if (Number.isFinite(start) && Number.isFinite(end) && end >= start) return end - start + 1;
+  return splitUnits(segment.storyText || "").length;
+}
+
+function shortLabelText(text, max = 16) {
+  const clean = String(text || "").replace(/\s+/g, " ").trim();
+  return clean.length > max ? `${clean.slice(0, max)}…` : clean;
+}
+
+// 过碎片段合并：相邻同场景、无硬边界、内容都远低于容量的两个片段合并成一个，减少总段数。
+// 仅在 repairSegmentCoverage 之后调用（保证单元区间连续无缺口）。
+function mergeTinySegments(segments, story) {
+  const list = [...(segments || [])];
+  if (list.length < 2) return { segments: list, merged: 0, messages: [] };
+  const units = splitUnits(story || "");
+  const castNames = collectCastNames(list);
+  const messages = [];
+  const mergedResult = [];
+  let merged = 0;
+  let i = 0;
+  while (i < list.length) {
+    const a = list[i];
+    const b = list[i + 1];
+    if (b) {
+      const sameScene =
+        String(a.scene || "").trim() === String(b.scene || "").trim() ||
+        (!String(a.scene || "").trim() && !String(b.scene || "").trim());
+      const noHardBoundary =
+        b.newScene !== true && !b.timeSkip && !a.timeSkip && a.dialogueManual !== true && b.dialogueManual !== true;
+      const unitsA = segmentUnitCount(a);
+      const unitsB = segmentUnitCount(b);
+      const textA = (a.storyText || "").length;
+      const textB = (b.storyText || "").length;
+      const tinyA = unitsA > 0 && unitsA <= 3 || textA <= 90;
+      const tinyB = unitsB > 0 && unitsB <= 3 || textB <= 90;
+      const combinedUnits = unitsA + unitsB;
+      const combinedText = textA + textB;
+      if (
+        sameScene &&
+        noHardBoundary &&
+        (tinyA || tinyB) &&
+        combinedUnits > 0 &&
+        combinedUnits <= 6 &&
+        combinedText <= 260
+      ) {
+        const startUnit = units.length ? Math.max(1, Number(a.startUnit) || 1) : undefined;
+        const endUnit = units.length ? Number(b.endUnit) || startUnit : undefined;
+        const mergedStory = units.length && startUnit != null && endUnit != null
+          ? extractUnits(units, startUnit, endUnit)
+          : `${a.storyText || ""}${b.storyText || ""}`;
+        const mergedSegment = {
+          ...a,
+          startUnit: units.length ? startUnit : a.startUnit,
+          endUnit: units.length ? endUnit : b.endUnit,
+          title: `${a.title || "片段"}＋${b.title || "片段"}`,
+          summary: shortLabelText(mergedStory, 54),
+          storyText: mergedStory,
+          scene: a.scene || b.scene,
+          newScene: Boolean(a.newScene),
+          characters: [...new Set([...(a.characters || []), ...(b.characters || [])])],
+          durationSeconds: a.durationSeconds || b.durationSeconds,
+          startTime: a.startTime || "00:00",
+          endTime: b.endTime || a.endTime,
+          needsReenrich: true,
+          fitCheck: null,
+          shots: [],
+          characterPositions: [],
+          endingPositions: [],
+          stateChanges: [],
+          nextStateSummary: "",
+          tailFramePrediction: "",
+          imageIds: [...new Set([...(a.imageIds || []), ...(b.imageIds || [])])],
+          imageUsage: { ...(a.imageUsage || {}), ...(b.imageUsage || {}) },
+          dialogueManual: false,
+          dialogueLLMAttributed: false,
+          ...dialogueFieldsFor(mergedStory, castNames),
+        };
+        messages.push(
+          `合并过碎片段：「${a.title || "片段"}」＋「${b.title || "片段"}」→「${mergedSegment.title}」（${unitsA + unitsB} 句 / ${combinedText} 字，仍处 ${a.durationSeconds || "默认"} 秒容量内）`,
+        );
+        mergedResult.push(mergedSegment);
+        merged += 1;
+        i += 2;
+        continue;
+      }
+    }
+    mergedResult.push(a);
+    i += 1;
+  }
+  return { segments: mergedResult, merged, messages };
+}
+
 function ensureVoiceoverMarks(storyText, shots, dialogueLines, dialogueDetails) {
   const sourceLines = extractDialogueLines(String(storyText || ""));
   const voPlainTexts = sourceLines
@@ -642,6 +744,7 @@ function sanitizeStaticAppearance(promptBody) {
 }
 
 async function checkPromptLogic({
+  job = null,
   segment,
   promptBody,
   settings,
@@ -682,7 +785,7 @@ async function checkPromptLogic({
 ${positions}
 
 剧本全局说明（导演笔记、术语表、机位布局、体位说明等）：
-${segment.globalNotes || "- 未提供"}
+${agent.effectiveNotes(job, segment.globalNotes || "", { segmentIndex: job?.currentSegmentIndex ?? null }) || "- 未提供"}
 
 ${continuityText}
 ${previousStateSummary ? `上一段结束状态（本段起始必须承接）：${previousStateSummary}` : ""}
@@ -735,6 +838,7 @@ function applyTailFrameRevision(segment, check, next = null) {
 }
 
 async function validateTailFrame({
+  job = null,
   segment,
   tailFramePath,
   settings,
@@ -775,6 +879,7 @@ async function validateTailFrame({
 9. 视线独立判定（不依赖预描写是否提及）：逐一检查实际尾帧中每个人物的眼睛朝向。只要画面里存在互动对象（对方人物、被触碰的身体部位、被操作的物体）或明确的事件方向，人物的眼睛却明显对准镜头/观众方向（直视镜头、对观众微笑、对观众表演），且本段原文没有明确要求该角色对镜头说话，就必须判 ok=false，issues 写明"人物看向镜头而非看向XX"。视线看向画外声源方向、看向画面边缘外的进出画人物、闭眼、低头看接触部位都合法；只有眼睛明确对准观众方向才算违规。多人同框时互相对看或看向主体，倾听者看向说话者。
 10. 尾帧景别独立判定（不依赖预描写是否提及，按构图判定不看景别标签）：检查实际尾帧的画面构图。判定标准：①主要人物是否膝盖以上或全身入画；②画面边缘或背景是否有至少一个环境参照物（门、墙、家具、道具、另一人物）可辨识。如果尾帧是面部、头肩或身体局部占满画面的特写/近景——包括仅头部、肩部和躯干入画、台面只有一小条边缘可见的情况——判 ok=false，issues 写明"尾帧为特写/近景，缺少全局位置信息"，promptFeedback 写"结尾必须拉回或切出到人物膝盖以上/全身入画、且环境参照物（门/墙/道具/另一人物）可辨识的构图；推近面部的运镜只能放在段中"。尾帧满足上述两条标准时，即使景别比起始紧，也不违反本条。只有本段是纯转场空镜（画面中没有任何人物）时本条不适用。
 11. 实际落位读取（与 ok 判定无关，必须总是执行）：仔细观察第 1 张图（本段实际尾帧）中每个人物，把画面里真实呈现的人物位置读出来写进 actualEndingPositions——每人一条：name（人物名，按剧情原文人物对号）、position（人物在画面/场景中的真实位置与相对当前机位的朝向：面向镜头/背对镜头/侧对镜头，以及相对其他人物的方位：前方/后方/侧方）、state（画面中真实的姿态、动作与接触部位，如坐姿/站姿/骑乘/半跪、手放哪里）。描述的是画面事实，不是剧情应该怎样；人物被部分遮挡时按可见部分如实描述（写明"上半身被门框遮挡"之类）。画面中没有人物则输出空数组。
+12. 图片记忆判定（与 ok 判定无关，必须总是执行）：判断第 1 张图（本段实际尾帧）能否作为下一段的全景人物关系"图片记忆"锚点——标准：主要人物同框、膝盖以上或全身入画、画面边缘或背景可辨识至少一个环境参照物（门/墙/家具/道具/另一人物）、无重大遮挡、能看清每个人物的相对站位与朝向。满足则 anchorUsable=true（下一段直接以尾帧作为记忆锚点）；不满足则 false。
 只输出 JSON：
 {
   "ok": true,
@@ -784,7 +889,8 @@ async function validateTailFrame({
   "revisedEndingPositions": [],
   "actualEndingPositions": "从实际尾帧画面读出的人物真实落位数组（规则11），每项 {name, position, state}；画面无人则空数组",
   "revisedNextStateSummary": "",
-  "promptFeedback": "如果实际画面没达到原文意图，写出需要强化进提示词的约束"
+  "promptFeedback": "如果实际画面没达到原文意图，写出需要强化进提示词的约束",
+  "anchorUsable": false
 }
 不要输出其他字段。`;
   const imageEntries = [];
@@ -816,7 +922,7 @@ ${segment.storyText || "- 未提供"}
 ${previousStateText || "- 未提供"}
 
 剧本全局说明（导演笔记、术语表、机位布局、体位说明等）：
-${segment.globalNotes || "- 未提供"}
+${agent.effectiveNotes(job, segment.globalNotes || "", { segmentIndex: job?.currentSegmentIndex ?? null }) || "- 未提供"}
 
 本段 ${Number(segment.durationSeconds) || 10} 秒检测说明：
 ${segment.fitCheck ? `${segment.fitCheck.fits ? "通过" : "未通过"}，${segment.fitCheck.reason || ""}` : "- 未检测"}
@@ -877,6 +983,7 @@ ${imageManifest}
     actualEndingPositions: normalizeCharacterPositions(result.actualEndingPositions),
     revisedNextStateSummary: String(result.revisedNextStateSummary || ""),
     promptFeedback: String(result.promptFeedback || ""),
+    anchorUsable: result.anchorUsable === true,
   };
 }
 
@@ -942,7 +1049,7 @@ async function classifyTailMismatch({
 ${segment.storyText || "- 未提供"}
 
 剧本全局说明（导演笔记、术语表、机位布局、体位说明等）：
-${segment.globalNotes || "- 未提供"}
+${agent.effectiveNotes(job, segment.globalNotes || "", { segmentIndex: job?.currentSegmentIndex ?? null }) || "- 未提供"}
 
 本段 ${Number(segment.durationSeconds) || 10} 秒检测说明：
 ${segment.fitCheck ? `${segment.fitCheck.fits ? "通过" : "未通过"}，${segment.fitCheck.reason || ""}` : "- 未检测"}
@@ -1015,6 +1122,7 @@ ${promptBody}
 }
 
 async function validateSegmentProcess({
+  job = null,
   segment,
   frames,
   promptBody,
@@ -1030,6 +1138,16 @@ async function validateSegmentProcess({
         .map((item) => `- ${item.name}：${item.position}${item.state ? `，${item.state}` : ""}`)
         .join("\n")
     : "- 未提供";
+  const endingPositions = Array.isArray(segment.endingPositions) && segment.endingPositions.length
+    ? segment.endingPositions
+        .map((item) => `- ${item.name}：${item.position}${item.state ? `，${item.state}` : ""}`)
+        .join("\n")
+    : "- 未提供";
+  const stateChanges = Array.isArray(segment.stateChanges) && segment.stateChanges.length
+    ? segment.stateChanges
+        .map((item) => `- ${item.character}：${item.from || "未知"} → ${item.to || "未知"}${item.action ? `，动作：${item.action}` : ""}`)
+        .join("\n")
+    : "- 无";
   const shotsText = Array.isArray(segment.shots) && segment.shots.length
     ? segment.shots
         .map(
@@ -1039,7 +1157,7 @@ async function validateSegmentProcess({
         .join("\n")
     : "- 未提供";
   const frameList = frames
-    .map((frame) => `- 约 ${frame.approxSeconds} 秒处的画面（第 ${frames.indexOf(frame) + 1} 张图）`)
+    .map((frame) => `- 第 ${Math.max(1, Math.round(frame.approxSeconds))} 秒的画面（第 ${frames.indexOf(frame) + 1} 张图）`)
     .join("\n");
   const refList = (visionImages || [])
     .map(
@@ -1053,7 +1171,7 @@ async function validateSegmentProcess({
         `- 第 ${frames.length + index + 1} 张图：${contextImageLabels[index] || "起始帧/上一段尾帧"}（连续性对比基准，不是本段过程帧）`,
     )
     .join("\n");
-  const system = `你是 H3 视频过程检查员。你会收到从同一段视频里按时间顺序抽取的几张过程帧（含大致时间戳）和参考图。你的任务是判断这段视频的“中段过程”是否达到了剧情原文想表达的结果，而不是只看结尾一帧。
+  const system = `你是 H3 视频过程检查员。你会收到从同一段视频里按时间顺序每秒抽取的过程帧（含秒级时间戳）和参考图，这些帧代表这段视频每秒发生的变化。你的任务是判断这段视频的“中段过程”是否达到了剧情原文想表达的结果、是否符合原文剧情走向，而不是只看结尾一帧。
 
 判断规则：
 1. 动作推进：相邻过程帧之间必须有可感知的进展（人物动作、姿态、表情、相对位置或镜头运动任一变化）。如果所有过程帧几乎相同（只有轻微光影/呼吸差异），说明整段画面静止或复读，ok=false。
@@ -1068,18 +1186,34 @@ async function validateSegmentProcess({
 9. 你拥有视觉能力，必须结合实际过程帧图片判断，不能只凭文字推测。参考图（角色/场景设定图）只用于辨认人物身份，不作为过程帧的对比标准。
 10. 结尾帧景别独立判定（与尾帧校验同标准，不依赖提示词是否描述了推近）：检查时间最靠后的过程帧（本段结尾附近的画面）。如果它已经是面部、头肩或身体局部占满画面的特写/近景（人物膝盖以上不完整、看不到任何环境参照物），且本段还有后续运镜空间，ok=false，issues 写明"结尾画面为特写/近景，缺少全局位置信息"，promptFeedback 写"结尾必须拉回或切出到人物膝盖以上/全身入画、且环境参照物可辨识的构图；推近面部的运镜只能放在段中"。若该特写只是段中推进的中间状态（后续帧已拉回），不算违规。
 
+判定与置信度：
+11. 能根据画面明确判断是否符合原文剧情走向时，confident=true，给出确定的 ok 判定。
+12. 画面模糊、关键动作看不清、人物被大量遮挡、画面崩坏无法辨认，或你无法确定是否符合原文剧情走向时，confident=false：此时必须把 description 写详细——客观描述从每秒画面中看到的实际内容（人物、动作、姿态、相对位置、场景变化、发生顺序），ok 按你的最佳猜测填写，由更强的模型复核，不要硬编造结论。
+13. 人物面向与空间方位描述（相对镜头，务必特别注意）：description 中描述人物时必须写清每个人物的面向（面向镜头/背对镜头/侧对镜头）和空间方位（相对当前机位/镜头的方位，如"镜头左前方""镜头右后方"，以及相对其他人物的方位关系），不要用"在房间中间""站着"这类模糊描述。这是判断剧情走向、人物关系与朝向是否正确的最关键依据。
+
+图片记忆判定（与 ok 判定无关，总是执行）：
+14. 从本段过程帧里找出所有能作为"图片记忆"的画面，写进 anchors 数组（对应上面列出的第 N 张过程帧图，时间戳是近似值，每段最多报 3 个，每帧一个元素）：
+   - kind 为 "panorama"：主要人物同框的全景人物关系帧——主要人物同框、膝盖以上或全身入画、画面边缘或背景可辨识至少一个环境参照物（门/墙/家具/道具）、无重大遮挡、能看清每个人物的相对站位与朝向。同一段可能有多帧合格，只报人物关系交代最完整、最接近本段结尾状态的一帧。
+   - kind 为 "person"：镜头单独交代某个人物位置的画面——某个主要人物单独或占画面主体的镜头（如他独自走到窗台、独自进入门口），人物姿态与位置清晰、环境参照物可辨识、能看清他站在哪、面向哪。每个角色只报最新（时间最靠后）的一帧。
+   - 同时存在全景帧与单人位置帧时都要报（组合记忆）；没有合格画面则 anchors 填空数组 []。
+15. 当 anchors 为空数组时，判断传入的上一段图片记忆图（若有，在连续性对比基准里，标签含"图片记忆"）是否仍然适用于下一段：只要人物关系、场景、站位没有发生根本性变化（过时），keepMemory=true（保留旧记忆）；若本段剧情已根本改变站位/换了场景、旧图人物关系已完全过时，keepMemory=false（舍弃旧记忆）。没有传入旧记忆图时 keepMemory 填 null。
+
 只输出 JSON：
 {
   "ok": true,
+  "confident": true,
   "issues": "没有问题，或列出过程帧与原文意图的具体差异（写清是第几张图、约几秒处）",
-  "promptFeedback": "如果过程没达到原文意图，写出需要强化进提示词的约束，例如动作节奏、人物在场、朝向关系"
+  "description": "对每秒过程帧实际画面的客观描述（confident=false 时必须详细填写；confident=true 时可填空字符串）",
+  "promptFeedback": "如果过程没达到原文意图，写出需要强化进提示词的约束，例如动作节奏、人物在场、朝向关系",
+  "anchors": [],
+  "keepMemory": null
 }
 不要输出其他字段。`;
   const user = `剧情原文：
 ${segment.storyText || "- 未提供"}
 
 剧本全局说明（导演笔记、术语表、机位布局、体位说明等）：
-${segment.globalNotes || "- 未提供"}
+${agent.effectiveNotes(job, segment.globalNotes || "", { segmentIndex: job?.currentSegmentIndex ?? null }) || "- 未提供"}
 
 本段 ${Number(segment.durationSeconds) || 10} 秒检测说明：
 ${segment.fitCheck ? `${segment.fitCheck.fits ? "通过" : "未通过"}，${segment.fitCheck.reason || ""}` : "- 未检测"}
@@ -1093,7 +1227,7 @@ ${shotsText}
 本段提示词正文（仅供理解意图，不是判定标准）：
 ${promptBody ? String(promptBody).slice(0, 2500) : "- 未提供"}
 
-待检查的过程帧（按时间顺序，已作为图片传入）：
+待检查的过程帧（按时间顺序，每秒 1 帧抽帧，已作为图片传入。这些画面代表这段视频每秒发生的变化，请判断是否符合原文剧情走向）：
 ${frameList}
 
 连续性对比基准（起始帧/上一段尾帧，跟在过程帧之后传入，只用于对比人物姿态与画面是否延续，不是本段过程帧）：
@@ -1102,27 +1236,123 @@ ${contextList || "- 无"}
 角色/场景参考图清单（跟在连续性基准之后传入，仅供辨认人物身份，绝不能当成过程帧来判定）：
 ${refList || "- 无"}
 
-请结合过程帧判断中段过程是否达到原文想表达的结果，输出 JSON。`;
+图片记忆任务（与 ok 判定无关）：从过程帧中找出所有能作为"图片记忆"的画面写进 anchors——全景人物关系帧（主要人物同框、全身或大半身、环境参照物可辨识、能看清相对站位与朝向，kind=panorama，每段最多报 1 帧）和镜头单独交代某个主要人物位置的画面（人物单独或占画面主体、能看到他站在哪面向哪，kind=person，每个角色只报最新一帧，最多 2 帧）；同时存在时都要报。没有合格画面 anchors 填 []。anchors 为 [] 时，判断连续性基准里的上一段图片记忆图（若有）是否已过时，输出 keepMemory。请结合过程帧判断中段过程是否达到原文想表达的结果、是否符合原文剧情走向。若画面模糊、关键内容无法看清，请客观描述你看到的画面内容并把 confident 置为 false，输出 JSON。`;
   const images = frames.map((frame) => frame.path);
   for (const imagePath of contextImages || []) {
-    if (images.length >= 8) break;
+    if (images.length >= MAX_VISION_IMAGES) break;
     images.push(imagePath);
   }
   for (const imagePath of visionImages || []) {
-    if (images.length >= 8) break;
+    if (images.length >= MAX_VISION_IMAGES) break;
     images.push(imagePath);
   }
-  const result = await chatJsonLogic({
+  const visionResult = await chatJsonLogic({
     system,
     user,
     settings,
     images,
     signal,
   });
+
+  const confident = visionResult.confident !== false;
+  const visionIssues = String(visionResult.issues || "");
+  const description = String(visionResult.description || "");
+  // 兼容新旧 schema：新模型输出 anchors 数组；旧模型仍输出单值 anchorSec 时归一化为全景锚点。
+  const normalizeAnchors = (result) => {
+    if (Array.isArray(result.anchors) && result.anchors.length) {
+      return result.anchors
+        .map((item, index) => {
+          const sec =
+            item.sec == null || item.sec === "" ? null : Number(item.sec);
+          if (sec == null || !Number.isFinite(sec)) return null;
+          return {
+            sec,
+            kind: item.kind === "person" ? "person" : "panorama",
+            subjects: Array.isArray(item.subjects)
+              ? item.subjects.map((s) => String(s).trim()).filter(Boolean)
+              : [],
+            index,
+          };
+        })
+        .filter(Boolean)
+        .slice(0, 3);
+    }
+    if (result.anchorSec != null && result.anchorSec !== "") {
+      const sec = Number(result.anchorSec);
+      if (Number.isFinite(sec)) return [{ sec, kind: "panorama", subjects: [], index: 0 }];
+    }
+    return [];
+  };
+  if (confident) {
+    return {
+      ok: visionResult.ok !== false,
+      confident: true,
+      issues: visionIssues,
+      promptFeedback: String(visionResult.promptFeedback || ""),
+      description,
+      anchors: normalizeAnchors(visionResult),
+      keepMemory: visionResult.keepMemory == null ? null : visionResult.keepMemory !== false,
+      escalated: false,
+    };
+  }
+
+  // 保险机制：视觉模型无法判断时，把它看到的画面描述 + 原文甩给更强的文本模型复核
+  const escalateSystem = `你是 H3 视频剧情复核员。视频视觉检查员无法明确判断某段视频是否符合剧情原文，它提供了从该视频每秒抽帧后看到的画面描述。你的任务：结合剧情原文和这段画面描述，判断这段视频的过程是否符合原文剧情走向。
+
+判断规则：
+1. 画面描述是唯一的事实依据（按时间顺序描述每秒画面，重点包含人物面向与空间方位——全部相对镜头的表述，如"面向镜头/背对镜头/镜头左前方"），不得臆测描述之外的画面。
+2. 对照剧情原文，判断画面内容与原文想表达的情节、人物动作、位置关系、人物面向与空间方位、发生顺序是否一致。
+3. 存疑从宽：只要画面描述与原文意图没有明显矛盾，或从描述中看不出明确违背原文的地方，ok=true（避免因视觉模型看不清而误杀重拍）。
+4. 只有画面描述明显违背原文剧情（人物动作、位置关系、情节顺序与原文相反或完全无关）时，ok=false。
+5. 提示词正文只是参考材料，不是硬标准。
+
+只输出 JSON：
+{
+  "ok": true,
+  "issues": "复核结论与依据，说明画面描述与原文的对应或矛盾之处",
+  "promptFeedback": "如果复核认为未达到原文意图，写出需要强化进提示词的约束；否则填空字符串"
+}
+不要输出其他字段。`;
+
+  const escalateUser = `剧情原文：
+${segment.storyText || "- 未提供"}
+
+剧本全局说明（导演笔记、术语表、机位布局、体位说明等）：
+${agent.effectiveNotes(job, segment.globalNotes || "", { segmentIndex: job?.currentSegmentIndex ?? null }) || "- 未提供"}
+
+本段 ${Number(segment.durationSeconds) || 10} 秒检测说明：
+${segment.fitCheck ? `${segment.fitCheck.fits ? "通过" : "未通过"}，${segment.fitCheck.reason || ""}` : "- 未检测"}
+
+本段起始状态：
+${positions}
+
+本段结束状态：
+${endingPositions}
+
+本段位移 / 姿势变化：
+${stateChanges}
+
+视觉模型对视频过程帧（每秒 1 帧）的画面描述：
+${description || "- 视觉模型未提供描述"}
+
+请结合剧情原文判断这段视频过程是否符合原文剧情走向，输出 JSON。`;
+
+  const escalated = await chatJsonLogic({
+    system: escalateSystem,
+    user: escalateUser,
+    settings,
+    signal,
+  });
   return {
-    ok: result.ok !== false,
-    issues: String(result.issues || ""),
-    promptFeedback: String(result.promptFeedback || ""),
+    ok: escalated.ok !== false,
+    confident: true,
+    issues: String(escalated.issues || ""),
+    promptFeedback: String(escalated.promptFeedback || ""),
+    visionIssues,
+    description,
+    anchors: normalizeAnchors(visionResult),
+    keepMemory: visionResult.keepMemory == null ? null : visionResult.keepMemory !== false,
+    escalated: true,
   };
 }
 
@@ -1144,6 +1374,30 @@ async function exportFile(settings, jobId, fileName, sourcePath) {
 function localUrl(jobDir, relativePath) {
   const parts = relativePath.split(path.sep).map((part) => encodeURIComponent(part));
   return `/media/jobs/${path.basename(jobDir)}/${parts.join("/")}`;
+}
+
+// 图片记忆：把选中的记忆帧（全景关系帧或单人物位置帧）持久化到 UPLOADS_DIR，
+// 返回可加入 job.images 的图片记录。只在任务内引用（kind=relationAnchor），
+// 不写入全局 images.json，避免污染参考图库。
+async function persistRelationAnchor(sourcePath, label, extra = {}) {
+  const id = crypto.randomUUID();
+  const ext = path.extname(sourcePath).toLowerCase() || ".jpg";
+  const filename = `relation_anchor_${id}${ext}`;
+  const destination = path.join(UPLOADS_DIR, filename);
+  await fs.copyFile(sourcePath, destination);
+  return {
+    id,
+    originalName: filename,
+    label: String(label || "人物关系记忆"),
+    kind: "relationAnchor",
+    filename,
+    url: `/media/uploads/${encodeURIComponent(filename)}`,
+    createdAt: new Date().toISOString(),
+    source: "relationAnchor",
+    memoryKind: extra.kind === "person" ? "person" : "panorama",
+    subjects: Array.isArray(extra.subjects) ? extra.subjects : [],
+    segmentIndex: extra.segmentIndex ?? null,
+  };
 }
 
 function assetAliases(name) {
@@ -1263,6 +1517,28 @@ export class JobManager {
           return hasUnattributed ? syncDialogueFields(segment, castNames) : segment;
         });
       }
+      // 恢复白膜确认门：awaitingWhiteMembraneConfirms 已持久化，但 whiteMembraneGates /
+      // whiteMembraneGatePromises（内含 Promise）无法序列化、恢复后为空。若不复建幽灵门，
+      // 前端白膜确认窗口点「确认/跳过」时后端找不到门，抛「该任务当前没有等待确认的白膜」，
+      // awaiting 永远清不掉——白膜确认窗口一直弹出且关不掉。复建后确认/跳过可正常清除 awaiting，
+      // H3 阶段也能照常拿到门承诺等待确认。
+      if (Array.isArray(job.awaitingWhiteMembraneConfirms) && job.awaitingWhiteMembraneConfirms.length) {
+        job.whiteMembraneGates = [];
+        job.whiteMembraneGatePromises = {};
+        for (const entry of job.awaitingWhiteMembraneConfirms) {
+          const sceneKey = String(entry?.sceneName || "").trim();
+          if (!sceneKey) continue;
+          this.createWhiteMembraneGate(job, {
+            sceneName: sceneKey,
+            blockingLayout: entry.blockingLayout || null,
+            whiteMembrane: entry.whiteMembrane || null,
+            sceneImage: entry.sceneImageUrl ? { url: entry.sceneImageUrl } : null,
+            characterModels: Array.isArray(entry.characterModels) ? entry.characterModels : [],
+            gateId: entry.gateId || undefined,
+          });
+          console.log(`[恢复] 任务 ${job.id} 重建白膜门「${sceneKey}」 gateId=${entry?.gateId || "(new)"}`);
+        }
+      }
       this.jobs.set(job.id, job);
       restored += 1;
     }
@@ -1323,6 +1599,8 @@ export class JobManager {
       progress: { current: 0, total: 0 },
       error: null,
       cancelled: false,
+      // 总控 Agent 状态：惰性——默认 null，首次激活（对话/求助）时才初始化，零 token 消耗
+      agentState: null,
       controller: new AbortController(),
       listeners: new Set(),
       events: [
@@ -1731,16 +2009,31 @@ export class JobManager {
           { sceneName, characterName: name },
         );
         const cm = await ensureTrellisCharacter(sheetPath, { name, comfyUrl: settings.trellis?.baseUrl });
+        // 建模后自动绑定骨骼：静态 GLB → Quaternius 动作库绑定（53 骨骼 + 46 动作）的 GLB，
+        // 白膜确认门里就能直接播放 LLM 选定的动作摆位。绑定失败不阻断建模（回退静态模型，明确告警）。
+        let rig = null;
+        try {
+          rig = await ensureCharacterRig(cm.glbPath, { name, height: cm.meta?.heightMeters ?? 1.75 });
+        } catch (rigError) {
+          this.addEvent(
+            job,
+            "white_membrane",
+            `【白膜】人物「${name}」骨骼绑定失败，回退静态模型（无动作）：${rigError.message}`,
+            { sceneName, characterName: name },
+          );
+        }
         models.push({
           name,
-          glbUrl: cm.glbUrl,
+          glbUrl: rig?.glbUrl || cm.glbUrl,
+          staticGlbUrl: cm.glbUrl,
           heightMeters: cm.meta?.heightMeters ?? 1.75,
           cached: cm.cached,
+          rigged: Boolean(rig),
         });
         this.addEvent(
           job,
           "white_membrane",
-          `【白膜】人物「${name}」白膜已就绪（${cm.cached ? "命中缓存" : "重建完成"}：${cm.meta?.faces ?? "?"} 面，1.75m 归一化，贴图 GLB 挂入确认门）`,
+          `【白膜】人物「${name}」白膜已就绪（${cm.cached ? "命中缓存" : "重建完成"}：${cm.meta?.faces ?? "?"} 面，1.75m 归一化，贴图 GLB 挂入确认门${rig ? "，骨骼已绑定可播放动作" : ""}）`,
           { sceneName, characterName: name },
         );
       } catch (error) {
@@ -1757,7 +2050,9 @@ export class JobManager {
   // 门承诺登记在 job.whiteMembraneGatePromises（按场景名索引），供 ensureChainPositionImages
   // 阶段四在调用 H3 合成前 await——通过与 positionGatePromises 并行的独立注册表，两者互不覆盖。
   // gateType='whiteMembrane' 让前端能区分"白膜待确认"和"位置图待确认"两类门。
-  awaitWhiteMembraneConfirm(job, { sceneName, blockingLayout, whiteMembrane, sceneImage, characterModels }) {
+  // 建门逻辑抽成 createWhiteMembraneGate 供 awaitWhiteMembraneConfirm 与任务恢复（loadPersisted）
+  // 共用，保证两路登记结构一致（awaiting 条目 + gate 表 + 门承诺）。
+  createWhiteMembraneGate(job, { sceneName, blockingLayout, whiteMembrane, sceneImage, characterModels, gateId }) {
     const sceneKey = String(sceneName || "").trim();
     let settle;
     const promise = new Promise((resolve) => {
@@ -1769,7 +2064,7 @@ export class JobManager {
     const stale = job.whiteMembraneGates.find((gate) => gate.gateKey === sceneKey);
     if (stale) stale.resolve({ action: "skip", layout: null });
     const gate = {
-      gateId: `wm|${sceneKey}|${Date.now()}-${job.whiteMembraneGates.length}`,
+      gateId: gateId || `wm|${sceneKey}|${Date.now()}-${job.whiteMembraneGates.length}`,
       gateKey: sceneKey,
       sceneName: sceneKey,
       resolve: (decision) => {
@@ -1783,6 +2078,12 @@ export class JobManager {
     };
     job.whiteMembraneGates.push(gate);
     job.whiteMembraneGatePromises[sceneKey] = promise;
+    // 任务恢复（loadPersisted）时 awaitingWhiteMembraneConfirms 已反序列化填好，
+    // 此处按 gateId/sceneName 去重，避免同一场景重复登记条目导致前端弹多张卡。
+    const duplicated = (job.awaitingWhiteMembraneConfirms || []).some(
+      (item) => item.gateId === gate.gateId || item.sceneName === sceneKey,
+    );
+    if (duplicated) return gate;
     job.awaitingWhiteMembraneConfirms.push({
       gateType: "whiteMembrane",
       gateId: gate.gateId,
@@ -1800,6 +2101,19 @@ export class JobManager {
       blockingLayout,
       canEditLayout: Boolean(blockingLayout),
     });
+    return gate;
+  }
+
+  awaitWhiteMembraneConfirm(job, { sceneName, blockingLayout, whiteMembrane, sceneImage, characterModels }) {
+    const sceneKey = String(sceneName || "").trim();
+    const gate = this.createWhiteMembraneGate(job, {
+      sceneName: sceneKey,
+      blockingLayout,
+      whiteMembrane,
+      sceneImage,
+      characterModels,
+    });
+    const promise = job.whiteMembraneGatePromises[sceneKey];
     this.addEvent(
       job,
       "white_membrane",
@@ -1945,13 +2259,13 @@ export class JobManager {
     // H3 链路位置靠文字坐标+门洞几何约束+数值校验闭环；白膜视觉引导走图片编辑链路。
     const basePrompt = buildPositionFramePrompt({ sceneImage, placedRefs, layoutBrief, layout });
     const maxAttempts = visionReady ? 3 : 1;
-    const probeTimestamps = [1.2, 2.4, 3.6];
+    const probeTimestamps = [1, 2, 3];
     let lastVerify = { ok: false, issues: "", feedback: "" };
     let lastFailedFrame = null;
 
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    // 单次定场草稿渲染 + 抽帧 [1,2,3]s + 视觉校验 的完整闭环（供重试/总控有界重试复用）
+    const renderAttempt = async (attempt, feedback) => {
       if (job.controller?.signal?.aborted) throw new Error("已取消");
-      const feedback = String(lastVerify.feedback || "").trim();
       const prompt = [basePrompt, feedback ? `上一版画面存在的问题（本版必须修正）：${feedback}` : ""]
         .filter(Boolean)
         .join("");
@@ -1978,10 +2292,10 @@ export class JobManager {
         );
         uploadedRefs.push({ ...ref, ...uploaded });
       }
-      onEvent(`【H3抽帧】正在用视频模型渲染定场草稿（第 ${attempt} 版，${refs.length} 张参考图，固定机位）`);
+      onEvent(`【H3抽帧】正在用视频模型渲染定场草稿（第 ${attempt} 版，${refs.length} 张参考图，时间静止·每秒一机位）`);
       const workflow = await buildWorkflow({
         prompt,
-        durationSeconds: 5,
+        durationSeconds: 3,
         refs: uploadedRefs,
         refVideos: [],
         refAudios: [],
@@ -1989,10 +2303,12 @@ export class JobManager {
         segmentIndex: 0,
         outputBaseName: `posdraft_v${attempt}_${Date.now()}`,
         quality: "fast",
+        upscale: false, // 定场草稿固定极速直出，不走高清放大
         aspectRatio: job.settings?.generation?.aspectRatio,
-        draftMegapixels: 0.9,
+        draftMegapixels: 0.6,
         draftSteps: 8,
         saveLatent: false,
+        onEvent: (m) => onEvent(`【参考注入】${m}`),
       });
       const adapted = await this.adaptWorkflowForWorker(job, client, null, workflow);
       const promptId = await client.submit(adapted);
@@ -2000,7 +2316,7 @@ export class JobManager {
       try {
         history = await client.waitForHistory(promptId, {
           signal: job.controller?.signal,
-          timeoutMs: estimateSegmentTimeoutMs(job.settings, 5),
+          timeoutMs: estimateSegmentTimeoutMs(job.settings, 3),
           onProgress: (progress) => {
             job.comfyProgress = progress;
           },
@@ -2062,17 +2378,92 @@ export class JobManager {
       if (!bestFrame) throw new Error("定场草稿抽帧失败：没有可用候选帧");
       lastVerify = bestFrame.verify;
       if (lastVerify.ok) {
+        return { ok: true, framePath: bestFrame.path, verify: lastVerify, videoPath, attempt };
+      }
+      lastFailedFrame = { path: bestFrame.path, verify: bestFrame.verify, attempt, videoPath };
+      return { ok: false, framePath: bestFrame.path, verify: bestFrame.verify, videoPath, attempt };
+    };
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const outcome = await renderAttempt(attempt, String(lastVerify.feedback || "").trim());
+      if (outcome.ok) {
         return {
-          imagePath: bestFrame.path,
+          imagePath: outcome.framePath,
           passed: true,
-          verify: lastVerify,
-          attempts: attempt,
-          videoPath,
+          verify: outcome.verify,
+          attempts: outcome.attempt,
+          videoPath: outcome.videoPath,
           mode: "draftFrame",
         };
       }
-      lastFailedFrame = { path: bestFrame.path, verify: bestFrame.verify, attempt, videoPath };
     }
+
+    // 兜底点 1：位置图连做 N 版不过 → 求助总控拍板（未配置/求助失败返回 null 走原逻辑，绝不阻塞）
+    if (
+      lastFailedFrame &&
+      !job.controller?.signal?.aborted &&
+      agent.isAgentConfigured(job.settings) &&
+      job.settings.agent?.consultOnFallback !== false
+    ) {
+      const consulted = await agent.agentConsult({
+        job,
+        settings: job.settings,
+        kind: "positionDraft",
+        materials: {
+          sceneName,
+          layoutBrief,
+          layoutChecks,
+          layout,
+          verify: lastVerify,
+          framePath: lastFailedFrame.path,
+          attempts: maxAttempts,
+          videoPath: lastFailedFrame.videoPath,
+        },
+        onEvent: (m) => onEvent(`【总控】${m}`),
+      });
+      if (consulted?.decision?.action === "relax") {
+        onEvent("【总控】放宽校验，采用最后一版位置图");
+        return {
+          ...lastFailedFrame,
+          passed: true,
+          verify: { ...lastVerify, agentRelaxed: true, issues: `${lastVerify.issues || ""}（总控放宽校验）` },
+          attempts: maxAttempts,
+          mode: "draftFrame",
+          agentReviewed: true,
+        };
+      }
+      if (consulted?.decision?.action === "promptFix") {
+        // 有界重试一次：按总控修正方向重新渲染
+        const retry = await renderAttempt(
+          maxAttempts + 1,
+          `${String(lastVerify.feedback || "")} 总控修正方向：${consulted.decision.detail}`,
+        );
+        if (retry.ok) {
+          return {
+            imagePath: retry.framePath,
+            passed: true,
+            verify: retry.verify,
+            attempts: retry.attempt,
+            videoPath: retry.videoPath,
+            mode: "draftFrame",
+            agentReviewed: true,
+          };
+        }
+        await this.agentStopForUnsolved(job, `位置图连续 ${maxAttempts} 版未通过视觉校验，总控修正后仍未通过`);
+        return {
+          imagePath: lastFailedFrame.path,
+          passed: false,
+          verify: lastVerify,
+          attempts: maxAttempts + 1,
+          mode: "draftFrame",
+        };
+      }
+      if (consulted?.decision?.action === "degrade" || consulted?.decision?.action === "none") {
+        await this.agentStopForUnsolved(job, `位置图连续 ${maxAttempts} 版未通过视觉校验，总控判定无法解决`);
+        return { ...lastFailedFrame, passed: false, verify: lastVerify, attempts: maxAttempts, mode: "draftFrame" };
+      }
+    }
+
     if (lastFailedFrame) {
       return {
         imagePath: lastFailedFrame.path,
@@ -2202,6 +2593,17 @@ export class JobManager {
     if (type !== "comfy_progress") this.schedulePersist(job);
   }
 
+  // 总控判定无解：停止任务并发出警报音（前端收到 agent_unsolved 事件后播放提示音）
+  async agentStopForUnsolved(job, reason) {
+    job.agentStopped = { at: new Date().toISOString(), reason: String(reason || "总控判定无法解决") };
+    job.cancelled = true;
+    this.addEvent(job, "agent_unsolved", `总控判定无法解决，任务已停止：${reason}`, {
+      reason: String(reason || ""),
+      alarm: true,
+    });
+    await this.persistJob(job).catch(() => {});
+  }
+
   publicJob(job) {
     return {
       id: job.id,
@@ -2223,6 +2625,7 @@ export class JobManager {
       awaitingPositionConfirms: job.awaitingPositionConfirms || [],
       awaitingPositionConfirm: (job.awaitingPositionConfirms || [])[0] || null,
       awaitingWhiteMembraneConfirms: job.awaitingWhiteMembraneConfirms || [],
+      agentStopped: job.agentStopped || null,
       events: job.events.slice(-200),
     };
   }
@@ -2300,6 +2703,26 @@ export class JobManager {
           });
         }
       } else if (!isActionMigrate && job.options.engine !== "demo") {
+        // 时长同步：续跑/重跑时旧段可能带着过期 durationSeconds（改设置前分好的段），
+        // 统一按当前 defaultDuration 刷新；手动延长过（manualDuration）的段保持原值不动。
+        // 同时清掉旧 fitCheck，让容量检测按新时长重跑。
+        const targetDuration = Number(job.options.defaultDuration) || 10;
+        let durationSynced = 0;
+        for (const segment of job.segments) {
+          if (segment.manualDuration === true) continue;
+          if (Number(segment.durationSeconds) !== targetDuration) {
+            segment.durationSeconds = targetDuration;
+            segment.fitCheck = null;
+            durationSynced += 1;
+          }
+        }
+        if (durationSynced) {
+          this.addEvent(
+            job,
+            "status",
+            `时长同步：${durationSynced} 个片段时长刷新为 ${targetDuration} 秒（以当前设置「每段视频时长」为准）`,
+          );
+        }
         const hasUnitRanges = job.segments.every(
           (segment) => Number(segment.startUnit) > 0,
         );
@@ -2359,6 +2782,10 @@ export class JobManager {
           settings: job.settings,
           duration: job.options.defaultDuration,
           signal: job.controller.signal,
+          onProgress: (index, total) => {
+            if (job.progress) job.progress.detail = `导演细化 ${Math.min(index + 1, total)}/${total} 段`;
+            this.addEvent(job, "enriching", `导演细化 ${Math.min(index + 1, total)}/${total} 段`);
+          },
         });
       }
       if (
@@ -2377,6 +2804,9 @@ export class JobManager {
       const advancedPipeline = job.options.pipeline !== "minimal";
       const expandCurrentSegment = async (index) => {
         const segment = job.segments[index];
+        if (job.progress) {
+          job.progress.detail = `容量检测 ${index + 1}/${job.segments.length} 段`;
+        }
         this.addEvent(job, "expanding", `正在检测第 ${index + 1} 段 ${job.options.defaultDuration} 秒容量…`);
         const expanded = await expandSegments({
           segments: [segment],
@@ -2412,14 +2842,14 @@ export class JobManager {
           { count: enriched.length },
         );
       };
-      const runSegmentWithRetries = async (segment, index, promptResult, worker) => {
+      const runSegmentWithRetries = async (segment, index, promptResult, worker, options = {}) => {
         const maxAttempts = fullAuto && advancedPipeline
           ? Math.max(1, Number(job.settings.generation?.maxSegmentRetries ?? 5) || 1)
           : 2;
         let lastError = null;
         for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
           try {
-            return await this.runSegment(job, segment, index, promptResult, worker);
+            return await this.runSegment(job, segment, index, promptResult, worker, options);
           } catch (error) {
             lastError = error;
             if (job.cancelled) throw error;
@@ -2490,6 +2920,15 @@ export class JobManager {
       }
       const runChainBody = async (chain, worker) => {
         const isFirstChain = chain.start === job.options.startIndex;
+        // 极速验证模式：本链各段先跑极速验证渲染→vLLM 校验→通过后再按正式档位生成正片；
+        // 校验重试只重验不重正式，正式渲染每段只跑一次。
+        const fastValidateOn =
+          job.options.engine !== "demo" && job.settings.generation?.fastValidate === true;
+        // 验证渲染固定提交到设置的验证节点（一个跑验证、一个跑正片），正片仍走当前链节点池。
+        const validationWorker =
+          fastValidateOn && this.resolveValidationWorker
+            ? this.resolveValidationWorker(job, worker)
+            : worker;
         let autoBacktrackBudget = fullAuto && advancedPipeline
           ? Math.max(0, Number(job.settings.generation?.maxAutoBacktracks ?? 8) || 0)
           : 0;
@@ -2503,10 +2942,29 @@ export class JobManager {
         };
         let cursor = 0;
         let prefetched = null;
+        // 校验服务（vLLM）健康哨兵：连续 3 次校验请求失败说明服务可能宕了，
+        // 此时所有校验都在"按通过处理"，必须醒目告警而不是静默放行
+        let validationFailureStreak = 0;
+        const noteValidationFailure = (segmentNumber, stage, message) => {
+          validationFailureStreak += 1;
+          if (validationFailureStreak >= 3) {
+            this.addEvent(
+              job,
+              "error",
+              `校验服务连续 ${validationFailureStreak} 次请求失败（最近一次：第 ${segmentNumber} 段${stage}），画面质量校验实际未生效，请检查 vLLM 服务是否正常`,
+            );
+          } else {
+            this.addEvent(job, "warning", `第 ${segmentNumber} 段${stage}请求失败，按通过处理：${message}`);
+          }
+        };
+        const noteValidationSuccess = () => {
+          validationFailureStreak = 0;
+        };
         while (cursor >= 0 && cursor < chain.indices.length && !job.cancelled) {
           const i = chain.indices[cursor];
           const segment = job.segments[i];
           job.currentSegmentIndex = i;
+          if (job.progress) job.progress.detail = `渲染第 ${i + 1}/${job.segments.length} 段：${segment.title || ""}`;
           this.addEvent(job, "segment_started", `开始生成第 ${i + 1}/${job.segments.length} 段：${segment.title}${worker.suffix}`, {
             segment: this.segmentPublic(segment, i),
             worker: worker.name,
@@ -2535,7 +2993,10 @@ export class JobManager {
           prefetchedData.stateFramePath === state.lastFramePath &&
           prefetchedData.predictionSnapshot === String(previous?.tailFramePrediction || "") &&
           prefetchedData.nextSummarySnapshot === String(previous?.nextStateSummary || "") &&
-          prefetchedData.positionsSnapshot === JSON.stringify(segment.characterPositions || [])
+          prefetchedData.positionsSnapshot === JSON.stringify(segment.characterPositions || []) &&
+          prefetchedData.relationAnchorSnapshot ===
+            JSON.stringify(Array.isArray(state.relationAnchors) ? state.relationAnchors : null) &&
+          prefetchedData.tailAnchorUsableSnapshot === (state.tailAnchorUsable === true)
         ) {
           promptResult = prefetchedData.promptResult;
           this.addEvent(job, "status", `第 ${i + 1} 段提示词已提前生成（与上一段校验并行）`);
@@ -2562,7 +3023,15 @@ export class JobManager {
 
         let result;
         try {
-          result = await runSegmentWithRetries(segment, i, promptResult, worker);
+          // 极速验证：先用极速工作流渲染验证版（pass="validate"），校验通过后由下方
+          // finalizeSegmentRender 按正式档位生成正片；关闭时维持原有单次渲染。
+          result = await runSegmentWithRetries(
+            segment,
+            i,
+            promptResult,
+            validationWorker,
+            fastValidateOn ? { pass: "validate" } : {},
+          );
         } catch (error) {
           if (job.cancelled) break;
           if (fullAuto && autoBacktrackBudget > 0) {
@@ -2579,7 +3048,7 @@ export class JobManager {
               state.lastVideoFileUrl = prevResult?.videoUrl || null;
               state.lastSegmentIndex = prevResult?.segmentIndex || null;
               if (prevResultIndex >= 0) job.results.splice(prevResultIndex, 1);
-              backtrackFeedback = `第 ${i + 2} 段（下一段）生成失败，怀疑第 ${i + 1} 段尾帧或逻辑有问题。请重新生成本段，确保尾帧人物位置、朝向、姿态清晰可延续。`;
+              backtrackFeedback = `第 ${i + 1} 段（下一段）生成失败，怀疑第 ${i} 段尾帧或逻辑有问题。请重新生成本段，确保尾帧人物位置、朝向、姿态清晰可延续。`;
               this.addEvent(
                 job,
                 "auto_backtrack",
@@ -2625,7 +3094,10 @@ export class JobManager {
           !job.cancelled &&
           job.options.engine !== "demo" &&
           job.options.useLastFrame &&
-          result.lastFramePath
+          result.lastFramePath &&
+          // 极速验证模式下此刻 result 还是低清验证版，正式渲染会替换它，
+          // 预取的尾帧快照必然与正式尾帧不匹配而被作废——跳过预取，避免白烧一次提示词生成
+          !fastValidateOn
         ) {
           const prefetchSegment = job.segments[nextChainIndex];
           const prefetchNext =
@@ -2633,6 +3105,10 @@ export class JobManager {
           const predictionSnapshot = String(segment.tailFramePrediction || "");
           const nextSummarySnapshot = String(segment.nextStateSummary || "");
           const positionsSnapshot = JSON.stringify(prefetchSegment.characterPositions || []);
+          const relationAnchorSnapshot = JSON.stringify(
+            Array.isArray(state.relationAnchors) ? state.relationAnchors : null,
+          );
+          const tailAnchorUsableSnapshot = state.tailAnchorUsable === true;
           const prefetchFramePath = result.lastFramePath;
           prefetched = this.generateScenePrompt(
             job,
@@ -2647,6 +3123,9 @@ export class JobManager {
               lastVideoPath: result.videoPath || null,
               lastVideoFileUrl: result.videoUrl || null,
               lastSegmentIndex: result.segmentIndex,
+              // 图片记忆：预取时快照当前记忆库与尾帧全景信号；本段校验后若记忆更新，预取结果作废重生成
+              relationAnchors: Array.isArray(state.relationAnchors) ? state.relationAnchors : null,
+              tailAnchorUsable: state.tailAnchorUsable === true,
             },
           )
             .then((prefetchResult) => ({
@@ -2657,6 +3136,8 @@ export class JobManager {
               predictionSnapshot,
               nextSummarySnapshot,
               positionsSnapshot,
+              relationAnchorSnapshot,
+              tailAnchorUsableSnapshot,
             }))
             .catch(() => null);
         } else {
@@ -2687,9 +3168,29 @@ export class JobManager {
           tailContextImages.push(state.lastFramePath);
           tailContextLabels.push(i === 0 ? "本段（第一段）实际尾帧" : "上一段尾帧（本段起始的连续性依据）");
         }
+        // 图片记忆：把上一段选出的记忆图（全景关系图 + 单人物位置图）全部作为连续性基准传入，
+        // 让校验模型判断它们是否已过时（keepMemory）以及本段是否产出新的合格记忆帧（anchors/anchorUsable）。
+        const relationAnchorEnabled =
+          job.options.engine !== "demo" && job.settings.generation?.relationAnchor === true;
+        if (relationAnchorEnabled && Array.isArray(state.relationAnchors) && state.relationAnchors.length) {
+          for (const anchor of state.relationAnchors.slice(0, 3)) {
+            tailContextImages.push(path.join(UPLOADS_DIR, anchor.filename));
+            tailContextLabels.push(
+              `上一段图片记忆（${
+                anchor.memoryKind === "person"
+                  ? `单人物位置：${anchor.subjects?.join("、") || "单人"}`
+                  : "全景人物关系"
+              }参考，用于判断是否过时，不是本段画面）`,
+            );
+          }
+        }
         let tailValid = true;
         let processValid = true;
         let processFeedback = "";
+        // 图片记忆跟踪：记录最近一次过程/尾帧校验结果与过程帧锚点拷贝，供重试循环结束后解析最终记忆。
+        let lastProcessCheck = null;
+        let lastTailCheck = null;
+        let lastAnchorRecords = [];
         const previousStateText =
           i === 0
             ? "第一段起始帧"
@@ -2712,8 +3213,9 @@ export class JobManager {
                 const segmentSeconds =
                   Number(segment.durationSeconds) || job.options.defaultDuration || 10;
                 frameCtx = await extractProcessFrames(result.videoPath, {
-                  intervalSeconds: Math.max(1.5, segmentSeconds / 4),
-                  maxFrames: 4,
+                  // 每秒 1 帧抽帧，把每秒画面变化喂给视觉模型判断是否符合原文剧情走向
+                  intervalSeconds: 1,
+                  maxFrames: Math.min(MAX_VISION_IMAGES - 4, Math.max(1, Math.ceil(segmentSeconds))),
                 });
                 const check = await validateSegmentProcess({
                   segment,
@@ -2726,7 +3228,36 @@ export class JobManager {
                   contextImageLabels: tailContextLabels,
                   signal: job.controller?.signal,
                 });
-                return { check };
+                lastProcessCheck = check;
+                let anchorRecord = null;
+                let anchorRecords = [];
+                if (relationAnchorEnabled && check.anchors?.length && frameCtx && frameCtx.frames.length) {
+                  const records = [];
+                  for (const anchorItem of check.anchors.slice(0, 3)) {
+                    const targetSec = Math.round(Number(anchorItem.sec));
+                    const anchorFrame = frameCtx.frames.find(
+                      (frame) => Math.round(Number(frame.approxSeconds)) === targetSec,
+                    );
+                    if (!anchorFrame) continue;
+                    try {
+                      const record = await persistRelationAnchor(
+                        anchorFrame.path,
+                        `人物关系记忆·第${i + 1}段·约${targetSec}s${anchorItem.kind === "person" ? "·单人" : ""}`,
+                        { kind: anchorItem.kind, subjects: anchorItem.subjects, segmentIndex: i },
+                      );
+                      records.push(record);
+                    } catch (error) {
+                      this.addEvent(
+                        job,
+                        "warning",
+                        `图片记忆帧保存失败，跳过本段锚点：${error.message}`,
+                      );
+                    }
+                  }
+                  anchorRecord = records[0] || null;
+                  anchorRecords = records;
+                }
+                return { check, anchorRecord, anchorRecords };
               } catch (error) {
                 return { error };
               } finally {
@@ -2755,6 +3286,7 @@ export class JobManager {
                   promptBody: promptResult?.finalPrompt || "",
                   signal: job.controller?.signal,
                 });
+                lastTailCheck = check;
                 return { check };
               } catch (error) {
                 return { error };
@@ -2763,27 +3295,27 @@ export class JobManager {
           : null;
         const [processOutcome, tailOutcome] = await Promise.all([processTask, tailTask]);
         if (processOutcome?.check) {
+          noteValidationSuccess();
           processValid = Boolean(processOutcome.check.ok);
           if (!processValid) {
             processFeedback = processOutcome.check.promptFeedback || processOutcome.check.issues || "";
           }
+          const escalatedMark = processOutcome.check.escalated ? "（置信度不足，已由更强模型复核）" : "";
           this.addEvent(
             job,
             "process_validation",
-            `第 ${i + 1} 段过程校验：${processValid ? "通过" : "未通过"}`,
+            `第 ${i + 1} 段过程校验：${processValid ? "通过" : "未通过"}${escalatedMark}`,
             {
               ok: processValid,
               issues: processOutcome.check.issues || "",
+              escalated: Boolean(processOutcome.check.escalated),
             },
           );
         } else if (processOutcome?.error) {
-          this.addEvent(
-            job,
-            "warning",
-            `第 ${i + 1} 段过程校验请求失败，按通过处理：${processOutcome.error.message}`,
-          );
+          noteValidationFailure(i + 1, "过程校验", processOutcome.error.message);
         }
         if (tailOutcome?.check) {
+          noteValidationSuccess();
           tailValid = Boolean(tailOutcome.check.ok);
           applyTailFrameRevision(segment, tailOutcome.check, next);
           this.addEvent(
@@ -2804,11 +3336,7 @@ export class JobManager {
             );
           }
         } else if (tailOutcome?.error) {
-          this.addEvent(
-            job,
-            "warning",
-            `第 ${i + 1} 段尾帧校验请求失败，按通过处理：${tailOutcome.error.message}`,
-          );
+          noteValidationFailure(i + 1, "尾帧校验", tailOutcome.error.message);
         }
         const maxTailRetries = Math.max(
           0,
@@ -2816,6 +3344,8 @@ export class JobManager {
         );
         let tailAttempt = 0;
         let latestTailIssues = tailOutcome?.check?.issues || "";
+        // 极速验证：记录"最后通过的提示词"，校验通过后正式渲染用它（重试只重验不重正式）
+        let activePromptResult = promptResult;
         while (
           (!tailValid || !processValid) &&
           result.lastFramePath &&
@@ -2914,7 +3444,16 @@ export class JobManager {
               mode: revisedPrompt.mode,
               refs: revisedPrompt.refs,
             });
-            result = await this.runSegment(job, segment, i, revisedPrompt);
+            activePromptResult = revisedPrompt;
+            // 极速验证：重试只跑极速验证渲染（pass="validate"），正式渲染在校验通过后统一进行
+            result = await this.runSegment(
+              job,
+              segment,
+              i,
+              revisedPrompt,
+              validationWorker,
+              fastValidateOn ? { pass: "validate" } : {},
+            );
             const ownSlot = job.results.findIndex((item) => item.segmentIndex === result.segmentIndex);
             if (ownSlot >= 0) job.results[ownSlot] = result;
             else job.results.push(result);
@@ -2927,10 +3466,12 @@ export class JobManager {
                     try {
                       const segSec = Number(segment.durationSeconds) || job.options.defaultDuration || 10;
                       retryFrameCtx = await extractProcessFrames(result.videoPath, {
-                        intervalSeconds: Math.max(1.5, segSec / 4),
-                        maxFrames: 4,
+                        // 每秒 1 帧抽帧，把每秒画面变化喂给视觉模型判断是否符合原文剧情走向
+                        intervalSeconds: 1,
+                        maxFrames: Math.min(MAX_VISION_IMAGES - 4, Math.max(1, Math.ceil(segSec))),
                       });
                       const check = await validateSegmentProcess({
+                        job,
                         segment,
                         frames: retryFrameCtx.frames,
                         promptBody: revisedPrompt.finalPrompt,
@@ -2941,7 +3482,36 @@ export class JobManager {
                         contextImageLabels: tailContextLabels,
                         signal: job.controller?.signal,
                       });
-                      return { check };
+                      lastProcessCheck = check;
+                      let anchorRecord = null;
+                      let anchorRecords = [];
+                      if (relationAnchorEnabled && check.anchors?.length && retryFrameCtx && retryFrameCtx.frames.length) {
+                        const records = [];
+                        for (const anchorItem of check.anchors.slice(0, 3)) {
+                          const targetSec = Math.round(Number(anchorItem.sec));
+                          const anchorFrame = retryFrameCtx.frames.find(
+                            (frame) => Math.round(Number(frame.approxSeconds)) === targetSec,
+                          );
+                          if (!anchorFrame) continue;
+                          try {
+                            const record = await persistRelationAnchor(
+                              anchorFrame.path,
+                              `人物关系记忆·第${i + 1}段·约${targetSec}s${anchorItem.kind === "person" ? "·单人" : ""}`,
+                              { kind: anchorItem.kind, subjects: anchorItem.subjects, segmentIndex: i },
+                            );
+                            records.push(record);
+                          } catch (error) {
+                            this.addEvent(
+                              job,
+                              "warning",
+                              `图片记忆帧保存失败，跳过本段锚点：${error.message}`,
+                            );
+                          }
+                        }
+                        anchorRecord = records[0] || null;
+                        anchorRecords = records;
+                      }
+                      return { check, anchorRecord, anchorRecords };
                     } catch (error) {
                       return { error };
                     } finally {
@@ -2959,10 +3529,15 @@ export class JobManager {
               contextImages: tailContextImages,
               contextImageLabels: tailContextLabels,
               previousStateText,
-              promptBody: promptResult?.finalPrompt || "",
+              // 重试验证的是 revisedPrompt 渲染出的新视频，必须用最后实际渲染的提示词，
+              // 否则校验模型拿旧提示词核对新画面会误判"画面与提示词不符"
+              promptBody: activePromptResult?.finalPrompt || "",
               signal: job.controller?.signal,
             }).then(
-              (check) => ({ check }),
+              (check) => {
+                lastTailCheck = check;
+                return { check };
+              },
               (error) => ({ error }),
             );
             const [retryProcessOutcome, retryTailOutcome] = await Promise.all([
@@ -2970,24 +3545,27 @@ export class JobManager {
               retryTailTask,
             ]);
             if (retryProcessOutcome?.check) {
+              noteValidationSuccess();
               processValid = Boolean(retryProcessOutcome.check.ok);
               if (!processValid) {
                 processFeedback = retryProcessOutcome.check.promptFeedback || retryProcessOutcome.check.issues || "";
               }
+              const retryEscalatedMark = retryProcessOutcome.check.escalated ? "（置信度不足，已由更强模型复核）" : "";
               this.addEvent(
                 job,
                 "process_validation",
-                `第 ${i + 1} 段过程重试校验：${processValid ? "通过" : "仍未通过"}`,
-                { ok: processValid, issues: retryProcessOutcome.check.issues || "" },
+                `第 ${i + 1} 段过程重试校验：${processValid ? "通过" : "仍未通过"}${retryEscalatedMark}`,
+                {
+                  ok: processValid,
+                  issues: retryProcessOutcome.check.issues || "",
+                  escalated: Boolean(retryProcessOutcome.check.escalated),
+                },
               );
             } else if (retryProcessOutcome?.error) {
-              this.addEvent(
-                job,
-                "warning",
-                `第 ${i + 1} 段过程重试校验请求失败，按通过处理：${retryProcessOutcome.error.message}`,
-              );
+              noteValidationFailure(i + 1, "过程重试校验", retryProcessOutcome.error.message);
             }
             if (retryTailOutcome?.check) {
+              noteValidationSuccess();
               tailValid = Boolean(retryTailOutcome.check.ok);
               if (!tailValid) {
                 latestTailIssues = retryTailOutcome.check.issues || latestTailIssues;
@@ -3000,11 +3578,7 @@ export class JobManager {
                 { ok: tailValid, issues: retryTailOutcome.check.issues || "" },
               );
             } else if (retryTailOutcome?.error) {
-              this.addEvent(
-                job,
-                "warning",
-                `第 ${i + 1} 段尾帧重试校验请求失败，按通过处理：${retryTailOutcome.error.message}`,
-              );
+              noteValidationFailure(i + 1, "尾帧重试校验", retryTailOutcome.error.message);
             }
           } catch (retryError) {
             this.addEvent(
@@ -3014,6 +3588,159 @@ export class JobManager {
             );
             break;
           }
+        }
+        // 兜底点 2：极速验证反复重试仍未通过（重试次数耗尽）→ 求助总控拍板
+        if (
+          fastValidateOn &&
+          (!tailValid || !processValid) &&
+          !job.controller?.signal?.aborted &&
+          agent.isAgentConfigured(job.settings) &&
+          job.settings.agent?.consultOnFallback !== false
+        ) {
+          const consulted = await agent.agentConsult({
+            job,
+            settings: job.settings,
+            kind: "validate",
+            materials: {
+              segmentIndex: i,
+              segmentPublic: this.segmentPublic(segment, i),
+              tailIssues: latestTailIssues || "",
+              processFeedback: processFeedback || "",
+              tailFramePath: result?.lastFramePath,
+              promptBody: activePromptResult?.finalPrompt,
+              maxAttempts: maxTailRetries,
+            },
+            onEvent: (m) => this.addEvent(job, "agent", `【总控】${m}`),
+          });
+          if (consulted?.decision?.action === "relax") {
+            this.addEvent(job, "agent", "【总控】放宽校验，本段按通过处理");
+            tailValid = true;
+            processValid = true;
+            if (result) result.agentRelaxed = true;
+          } else if (consulted?.decision?.action === "promptFix" && activePromptResult) {
+            // 有界重试一次：按总控修正方向重新生成提示词并再跑一轮极速验证
+            this.addEvent(job, "agent", `【总控】按修正方向重试一次极速验证：${consulted.decision.detail}`);
+            try {
+              const revisedPrompt = await this.generateScenePrompt(
+                job,
+                segment,
+                previous,
+                next,
+                continuityMode,
+                `总控修正方向：${consulted.decision.detail}`,
+                state,
+              );
+              job.currentPrompt = revisedPrompt.finalPrompt;
+              job.currentPromptConstraintsLength = revisedPrompt.constraintsLength || 0;
+              job.currentRefs = revisedPrompt.refs;
+              activePromptResult = revisedPrompt;
+              result = await this.runSegment(job, segment, i, revisedPrompt, validationWorker, { pass: "validate" });
+              const ownSlot = job.results.findIndex((item) => item.segmentIndex === result.segmentIndex);
+              if (ownSlot >= 0) job.results[ownSlot] = result;
+              else job.results.push(result);
+              let retryTail = true;
+              let retryProcess = true;
+              if (
+                result.lastFramePath &&
+                job.options.engine !== "demo" &&
+                job.settings.generation?.validateTailFrame !== false
+              ) {
+                try {
+                  const check = await validateTailFrame({
+                    job,
+                    segment,
+                    tailFramePath: result.lastFramePath,
+                    settings: job.settings,
+                    visionImages: tailVisionImages,
+                    visionImageLabels: tailVisionLabels,
+                    contextImages: tailContextImages,
+                    contextImageLabels: tailContextLabels,
+                    previousStateText,
+                    promptBody: revisedPrompt.finalPrompt,
+                    signal: job.controller?.signal,
+                  });
+                  retryTail = Boolean(check.ok);
+                  if (!check.ok) latestTailIssues = check.issues || latestTailIssues;
+                } catch {
+                  retryTail = true;
+                }
+              }
+              if (
+                result.videoPath &&
+                job.options.engine !== "demo" &&
+                job.settings.generation?.validateProcess !== false
+              ) {
+                let frameCtx = null;
+                try {
+                  const segSec = Number(segment.durationSeconds) || job.options.defaultDuration || 10;
+                  frameCtx = await extractProcessFrames(result.videoPath, {
+                    intervalSeconds: 1,
+                    maxFrames: Math.min(MAX_VISION_IMAGES - 4, Math.max(1, Math.ceil(segSec))),
+                  });
+                  const check = await validateSegmentProcess({
+                    job,
+                    segment,
+                    frames: frameCtx.frames,
+                    promptBody: revisedPrompt.finalPrompt,
+                    settings: job.settings,
+                    visionImages: tailVisionImages,
+                    visionImageLabels: tailVisionLabels,
+                    contextImages: tailContextImages,
+                    contextImageLabels: tailContextLabels,
+                    signal: job.controller?.signal,
+                  });
+                  retryProcess = Boolean(check.ok);
+                } catch {
+                  retryProcess = true;
+                } finally {
+                  if (frameCtx) await cleanupProcessFrames(frameCtx.outDir).catch(() => {});
+                }
+              }
+              tailValid = retryTail;
+              processValid = retryProcess;
+              if (!tailValid || !processValid) {
+                await this.agentStopForUnsolved(job, `第 ${i + 1} 段极速验证总控修正后仍未通过`);
+                throw new Error("总控修正后极速验证仍未通过，任务已停止");
+              }
+            } catch (error) {
+              if (job.agentStopped) throw error;
+              await this.agentStopForUnsolved(job, `第 ${i + 1} 段总控修正重试异常：${error.message}`);
+              throw error;
+            }
+          } else if (consulted?.decision?.action === "degrade" || consulted?.decision?.action === "none") {
+            await this.agentStopForUnsolved(job, `第 ${i + 1} 段极速验证反复未过，总控判定无法解决`);
+            throw new Error("总控判定无法解决，任务已停止");
+          }
+        }
+        // 极速验证：vLLM 校验通过后按正式档位生成正片（每段只正式渲染一次；验证视频已抽帧完毕可安全覆盖）。
+        // 校验重试只跑极速验证（上面 while 内 pass="validate"），正式渲染用最后通过的提示词。
+        if (fastValidateOn && tailValid && processValid && result?.isValidatePass) {
+          this.addEvent(
+            job,
+            "segment_started",
+            `第 ${i + 1} 段极速验证通过，正在按正式档位生成正片${worker?.suffix || ""}`,
+            { segment: this.segmentPublic(segment, i), worker: worker?.name || null },
+          );
+          try {
+            result = await runSegmentWithRetries(segment, i, activePromptResult, worker, { pass: "final" });
+          } catch (finalError) {
+            // 验证已通过、正式渲染失败：问题出在正式档位渲染本身，记录后抛错交由上层失败兜底
+            this.addEvent(
+              job,
+              "error",
+              `第 ${i + 1} 段极速验证已通过，但正式档位渲染失败：${finalError.message}`,
+            );
+            throw finalError;
+          }
+          const finalSlot = job.results.findIndex((item) => item.segmentIndex === result.segmentIndex);
+          if (finalSlot >= 0) job.results[finalSlot] = result;
+          else job.results.push(result);
+          this.addEvent(
+            job,
+            "segment_rendered",
+            `第 ${i + 1} 段正片已生成（正式档位）`,
+            { segmentIndex: i + 1 },
+          );
         }
         await this.markReplayCameraEligible(job, i, tailValid && processValid);
         if (result.lastFramePath && job.options.engine !== "demo" && tailValid) {
@@ -3076,7 +3803,7 @@ export class JobManager {
               state.lastVideoFileUrl = prevResult?.videoUrl || null;
               state.lastSegmentIndex = prevResult?.segmentIndex || null;
               if (prevResultIndex >= 0) job.results.splice(prevResultIndex, 1);
-              backtrackFeedback = `第 ${i + 2} 段（下一段）尾帧校验失败，怀疑第 ${i + 1} 段尾帧有问题。请重新生成本段，确保尾帧人物位置、朝向、姿态清晰可延续，并给出可靠的 tailFramePrediction。`;
+              backtrackFeedback = `第 ${i + 1} 段（下一段）尾帧校验失败，怀疑第 ${i} 段尾帧有问题。请重新生成本段，确保尾帧人物位置、朝向、姿态清晰可延续，并给出可靠的 tailFramePrediction。`;
               this.addEvent(
                 job,
                 "auto_backtrack",
@@ -3120,6 +3847,100 @@ export class JobManager {
             );
           }
         }
+        // 图片记忆：解析传给下一段的记忆库（尾帧全景优先，其次过程帧记忆，再次保留旧记忆）。
+        // 记忆库 = 1 张全景关系图（权威全员站位）+ 最多 2 张单人物位置图（镜头单独交代的人物），共 ≤3 张；
+        // 组合起来才是本段的完整记忆。下一段是新场景时不做（新场景链状态独立，旧锚点必然过时）。
+        const nextIsSceneChange = Boolean(next && sceneReallyChanges(segment, next));
+        if (relationAnchorEnabled && next && !nextIsSceneChange && !job.cancelled) {
+          const oldAnchors = Array.isArray(state.relationAnchors) ? state.relationAnchors : [];
+          const newRecords = [];
+          if (lastTailCheck?.anchorUsable && result.lastFramePath) {
+            try {
+              const tailAnchor = await persistRelationAnchor(
+                result.lastFramePath,
+                `人物关系记忆·第${i + 1}段·尾帧`,
+                { kind: "panorama", subjects: [], segmentIndex: i },
+              );
+              newRecords.push(tailAnchor);
+            } catch (error) {
+              this.addEvent(
+                job,
+                "warning",
+                `图片记忆尾帧保存失败，按无新锚点处理：${error.message}`,
+              );
+            }
+          }
+          for (const record of Array.isArray(lastAnchorRecords) ? lastAnchorRecords : []) {
+            if (!newRecords.some((item) => item.id === record.id)) newRecords.push(record);
+          }
+          // keepOld：旧记忆是否保留。仅当模型明确判定旧记忆已过时（anchors 空且 keepMemory=false）才全清，
+          // 否则旧记忆与新记忆互补保留（新全景未拍到的单人位置、旧单人图未被本段覆盖时延续）。
+          const keepOld = lastProcessCheck?.keepMemory !== false;
+          let merged = [];
+          // 全景关系图：本段新全景 > 旧全景（keepOld 时）
+          const newPanorama = newRecords.find((record) => record.memoryKind !== "person");
+          if (newPanorama) merged.push(newPanorama);
+          else if (keepOld) {
+            const oldPanorama = oldAnchors.find((anchor) => anchor.memoryKind !== "person");
+            if (oldPanorama) merged.push(oldPanorama);
+          }
+          // 单人物位置图：本段新单人覆盖同角色旧单人，旧单人未被覆盖时延续；每角色最新一张，最多 2 张
+          const personBySubject = new Map();
+          for (const record of newRecords) {
+            if (record.memoryKind !== "person") continue;
+            const key = (record.subjects?.join(",") || "single").trim();
+            personBySubject.set(key, record);
+          }
+          if (keepOld) {
+            for (const old of oldAnchors) {
+              if (old.memoryKind !== "person") continue;
+              const key = (old.subjects?.join(",") || "single").trim();
+              if (!personBySubject.has(key)) personBySubject.set(key, old);
+            }
+          }
+          for (const personRecord of personBySubject.values()) merged.push(personRecord);
+          // 上限 3 张，全景优先
+          merged = merged.slice(0, 3);
+          // 清理被替换/弃用的旧记忆文件与 job.images 条目
+          const keptIds = new Set(merged.map((anchor) => anchor.id));
+          for (const old of oldAnchors) {
+            if (keptIds.has(old.id)) continue;
+            await fs.unlink(path.join(UPLOADS_DIR, old.filename)).catch(() => {});
+          }
+          job.images = (job.images || []).filter((img) => img.kind !== "relationAnchor" || keptIds.has(img.id));
+          for (const anchor of merged) {
+            if (!(job.images || []).some((img) => img.id === anchor.id)) {
+              job.images = [...(job.images || []), anchor];
+            }
+          }
+          state.relationAnchors = merged;
+          if (merged.length) {
+            const sourceSummary = merged
+              .map((anchor) =>
+                anchor.memoryKind === "person"
+                  ? `${anchor.subjects?.join("、") || "单人"}位置`
+                  : "全景关系",
+              )
+              .join(" + ");
+            this.addEvent(
+              job,
+              "relation_anchor",
+              `第 ${i + 1} 段图片记忆已更新（${sourceSummary}），将传给第 ${i + 2} 段稳定人物站位`,
+              { anchors: merged, source: sourceSummary },
+            );
+          } else {
+            if (oldAnchors.length) {
+              this.addEvent(
+                job,
+                "relation_anchor",
+                `第 ${i + 1} 段图片记忆已舍弃（模型判定过时或无合格记忆帧），第 ${i + 2} 段不传记忆图`,
+              );
+            }
+          }
+        }
+        // 尾帧能否看全全员位置（供下一段决定是否启用记忆图兜底）：本段尾帧即下一段起始帧，
+        // 若尾帧校验判定它是合格全景（能看到全员相对站位），下一段不需要记忆图占参考名额。
+        state.tailAnchorUsable = lastTailCheck?.anchorUsable === true;
         if (result.lastFramePath) {
           state.lastFramePath = result.lastFramePath;
           state.lastFrameFileUrl = result.lastFrameUrl;
@@ -3213,7 +4034,11 @@ export class JobManager {
         this.addEvent(job, "status", "全部片段生成完成", { count: job.results.length });
       }
     } catch (error) {
-      if (job.cancelled) {
+      if (job.agentStopped) {
+        job.status = "failed";
+        job.error = job.agentStopped.reason;
+        this.addEvent(job, "error", job.agentStopped.reason);
+      } else if (job.cancelled) {
         job.status = "cancelled";
         this.addEvent(job, "status", "任务已取消");
       } else {
@@ -3549,6 +4374,38 @@ export class JobManager {
     return healthy.length ? [primary, ...healthy] : [primary];
   }
 
+  // 极速验证节点解析：按设置里 validateWorker 的名字/键/baseUrl 匹配主节点与并发节点，
+  // 验证渲染固定提交到该节点，正片仍走场景链节点池；未配置或找不到时回退到当前链节点。
+  resolveValidationWorker(job, chainWorker) {
+    const wanted = String(job.settings?.generation?.validateWorker || "").trim();
+    if (!wanted) return chainWorker;
+    const primaryUrl = String(job.settings.comfyui?.baseUrl || "http://127.0.0.1:8188")
+      .trim()
+      .replace(/\/+$/, "");
+    const candidates = [
+      { key: "primary", name: "主渲染节点", baseUrl: primaryUrl },
+      ...(Array.isArray(job.settings.comfyui?.nodes) ? job.settings.comfyui.nodes : [])
+        .filter((node) => node?.baseUrl && node.enabled !== false)
+        .map((node, index) => ({
+          key: `node_${String(node.baseUrl).trim().replace(/[^a-zA-Z0-9]/g, "")}`,
+          name: String(node?.name || "").trim() || `渲染节点 ${index + 1}`,
+          baseUrl: String(node.baseUrl).trim().replace(/\/+$/, ""),
+        })),
+    ];
+    const found = candidates.find(
+      (worker) => worker.name === wanted || worker.key === wanted || worker.baseUrl === wanted,
+    );
+    if (!found) {
+      this.addEvent(
+        job,
+        "warning",
+        `未找到验证节点「${wanted}」，验证渲染回退到当前链节点（${chainWorker?.name || "主渲染节点"}）`,
+      );
+      return chainWorker;
+    }
+    return { ...found, suffix: "" };
+  }
+
   segmentPublic(segment, index) {
     return {
       index: index + 1,
@@ -3651,6 +4508,46 @@ export class JobManager {
         missing.push({ ...item, segmentTitle: segment.title || "" });
       }
     }
+    // 兜底（minimal 管线跳过导演细化时 imagePrompts 为空）：从角色简表 cast 与各段出场人物推导缺失的角色图。
+    // 此前"自动生成缺失角色"只认 imagePrompts，一旦走极简管线就整体哑火，位置图合成因绑不到人而静默跳过。
+    if (cast.length) {
+      const appearing = new Set();
+      for (const segment of segments || []) {
+        for (const name of Array.isArray(segment.characters) ? segment.characters : []) {
+          const clean = String(name || "").trim();
+          if (clean) appearing.add(clean);
+        }
+      }
+      let fallbackAdded = 0;
+      for (const castInfo of cast) {
+        const clean = String(castInfo.name || "").trim();
+        if (!clean || !appearing.has(clean)) continue;
+        if (castInfo.voiceOnly) continue;
+        if (groupRe.test(clean) || genericRe.test(clean)) continue;
+        const key = `character:${clean}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (assetAlreadyExists({ type: "character", name: clean }, job.images || [])) continue;
+        const details = [castInfo.gender, castInfo.age, castInfo.appearance].filter(Boolean).join("，");
+        missing.push({
+          type: "character",
+          name: clean,
+          prompt: details
+            ? `${clean}（${details}）正面/侧面/背面多角度角色设定图，面部、发型、服装、身材比例、表情、光线清晰，严格按上述年龄与外貌特征，16:9 写实风格，适合作为视频参考图。`
+            : `${clean} 正面/侧面/背面多角度角色设定图，面部、发型、服装、身材比例清晰，16:9 写实风格，适合作为视频参考图。`,
+          needsGeneration: true,
+          segmentTitle: "",
+        });
+        fallbackAdded += 1;
+      }
+      if (fallbackAdded) {
+        this.addEvent(
+          job,
+          "asset_generating",
+          `按角色简表与出场人物核对：${fallbackAdded} 个角色缺少参考图，将自动生成`,
+        );
+      }
+    }
     if (!missing.length) return;
     const nodeCount = Math.max(1, imageNodeCountFor(job.settings, "scene"));
     this.addEvent(
@@ -3716,7 +4613,7 @@ export class JobManager {
           "你是影视场景美术指导。根据剧情原文为一个场景写图像生成提示词：60—120字中文，按镜头从远到近描述空间结构、主要家具/道具及其位置关系、光源与色调氛围、材质细节。提示词中禁止出现任何人物。",
         user: [
           `场景名：${sceneName}`,
-          `全局说明：${String(segment?.globalNotes || "").slice(0, 500)}`,
+          `全局说明：${String(agent.effectiveNotes(job, segment?.globalNotes || "", { segmentIndex: job?.currentSegmentIndex ?? null }) || "").slice(0, 500)}`,
           `剧情原文：`,
           String(segment?.storyText || "").slice(0, 1500),
           "",
@@ -3942,6 +4839,8 @@ export class JobManager {
       `检测到 ${heads.length} 个后续场景链首（${heads.map((head) => head.sceneName).join("、")}）：已有人工确认过的位置图直接复用，其余 ${pending.length} 个并行合成（每张都会像开场位置图一样走校验/确认）`,
     );
     // 阶段二（并行）：各场景同时做布局描述（LLM）——串行逐个描述是此前"场景一个一个来"的耗时大头之一
+    // 日志前缀按模式区分：图片记忆走【布局】（无 3D 白膜），否则【白膜】
+    const chainWmTag = job.settings?.generation?.relationAnchor === true ? "【布局】" : "【白膜】";
     const describedScenes = await Promise.all(
       pending.map(async (item) => {
         const { segment, sceneName, declaredCharacters, characterImages, sceneImage } = item;
@@ -3996,7 +4895,7 @@ export class JobManager {
             this.addEvent(
               job,
               "chain_position",
-              `【白膜】场景「${sceneName}」人物几何已由视觉模型切出：${Object.keys(geometryByChar).join("、")}（轮廓+面朝）`,
+              `${chainWmTag}场景「${sceneName}」人物几何已由视觉模型切出：${Object.keys(geometryByChar).join("、")}（轮廓+面朝）`,
             );
           }
           const blockingLayout = constrainDoorLayout(
@@ -4008,19 +4907,19 @@ export class JobManager {
             this.addEvent(
               job,
               "chain_position",
-              `【白膜】场景「${sceneName}」门内人物坐标几何约束：${blockingLayout.doorConstrained.join("、")}（门洞矩形内偏深处侧）`,
+              `${chainWmTag}场景「${sceneName}」门内人物坐标几何约束：${blockingLayout.doorConstrained.join("、")}（门洞矩形内偏深处侧）`,
             );
           }
           this.addEvent(
             job,
             "chain_position",
-            `【白膜】场景「${sceneName}」布局${described.screenSourced ? "由视觉模型从场景底图读出，标记锚定图中实物位置" : "按原文文本整理（视觉链路未启用或调用失败）"}`,
+            `${chainWmTag}场景「${sceneName}」布局${described.screenSourced ? "由视觉模型从场景底图读出，标记锚定图中实物位置" : "按原文文本整理（视觉链路未启用或调用失败）"}`,
           );
           if (described.fittedCam) {
             this.addEvent(
               job,
               "chain_position",
-              `【白膜】场景「${sceneName}」相机已按门洞实测拟合（俯角${described.fittedCam.pitchDeg}°·视场${described.fittedCam.fovDeg}°）——3D 白膜"场景机位"视图与底图透视逐点对齐`,
+              `${chainWmTag}场景「${sceneName}」相机已按门洞实测拟合（俯角${described.fittedCam.pitchDeg}°·视场${described.fittedCam.fovDeg}°）——${job.settings?.generation?.relationAnchor === true ? "位置参考图" : "3D 白膜“场景机位”视图"}与底图透视逐点对齐`,
             );
           }
           // 人物站位＝视觉 LLM 从场景底图读出的语义坐标（提案，供人工在扫描白膜上微调）；
@@ -4028,7 +4927,7 @@ export class JobManager {
           // 不用 LLM 推断的程序化方块冒充白膜。
           return { ...item, positionText, described, blockingLayout };
         } catch (error) {
-          this.addEvent(job, "warning", `【白膜】场景「${sceneName}」位置描述失败，跳过该链首位置图：${error.message}`);
+          this.addEvent(job, "warning", `${chainWmTag}场景「${sceneName}」位置描述失败，跳过该链首位置图：${error.message}`);
           return null;
         }
       }),
@@ -4097,10 +4996,13 @@ export class JobManager {
     // 与位置图确认门并行独立——白膜门管"几何布局得先确认"，位置图门管"H3 成品得再确认"。
     // 每个场景先跑 TRELLIS 把场景底图重建成真实白膜 GLB（失败＝硬错误中止，不降级回
     // LLM 程序化方块），门上布局＝重建白膜＋视觉 LLM 人物站位。
+    // 图片记忆与 TRELLIS 3D 白膜建模互斥：开启图片记忆时跳过整条白膜链（场景重建＋人物模型＋确认门），
+    // 站位由全景人物关系记忆图在段间传递锚定，不再重建 3D 白膜，链首位置图仍按 LLM 语义布局经 H3 合成。
+    const relationAnchorEnabled = job.settings?.generation?.relationAnchor === true;
     let whiteMembraneRegistered = 0;
     for (const item of toSynthesize) {
       if (job.cancelled) break;
-      if (!item.blockingLayout || job.whiteMembraneGatePromises?.[item.sceneName]) continue;
+      if (relationAnchorEnabled || !item.blockingLayout || job.whiteMembraneGatePromises?.[item.sceneName]) continue;
       const whiteMembrane = await this.generateSceneWhiteMembrane(job, item.sceneName, item.sceneImage);
       // 人物白膜：布局里的每个就位人物，按角色表重建真实模型替换胶囊（缺参考图的角色跳过）。
       const context = `${item.segment?.storyText || ""} ${item.segment?.globalNotes || ""}`;
@@ -4168,6 +5070,11 @@ export class JobManager {
       const item = toSynthesize[index];
       const outcome = synthesisSettled[index];
       if (outcome.status === "rejected") {
+        // 缺人物属于素材硬缺失，不允许静默降级继续生成——直接停任务
+        if (outcome.reason?.code === "missing_characters") {
+          this.addEvent(job, "error", String(outcome.reason?.message || outcome.reason));
+          throw outcome.reason;
+        }
         this.addEvent(
           job,
           "warning",
@@ -4346,9 +5253,10 @@ export class JobManager {
     const imageList = job.images || [];
     const sceneImage = matchSceneImage(imageList, segment.scene);
     const characterImages = imageList.filter((image) => image.kind === "character");
-    const declaredCharacters = (Array.isArray(segment.characters) ? segment.characters : [])
-      .map((name) => String(name || "").trim())
-      .filter(Boolean);
+    // 出场人物以角色简表 cast 为准过滤（与链首 resolveSegmentCharacters 同口径）：
+    // 剧本直入的 characters 列表可能混入台词误判名（如整句台词），不过滤会导致位置图绑定失败而静默跳过
+    const castNames = (job.cast || []).map((c) => String(c.name || "").trim()).filter(Boolean);
+    const declaredCharacters = resolveSegmentCharacters(segment, castNames);
     const characterRefs = [];
     for (const name of declaredCharacters) {
       const image = pickCharacterImage(
@@ -4387,6 +5295,11 @@ export class JobManager {
       });
     const legacyExisting = findExistingPosition();
     const manualConfirm = job.settings?.generation?.positionManualConfirm !== false;
+    // 图片记忆与 TRELLIS 3D 白膜建模互斥：开启图片记忆时跳过白膜链（场景重建＋人物模型＋确认门），
+    // 开场位置图仍按 LLM 语义布局经 H3 合成，站位由全景人物关系记忆图在段间传递锚定。
+    const relationAnchorEnabled = job.settings?.generation?.relationAnchor === true;
+    // 日志前缀按模式区分：图片记忆走【布局】（无 3D 白膜），否则【白膜】，避免误导
+    const wmTag = relationAnchorEnabled ? "【布局】" : "【白膜】";
     if (legacyExisting && !legacyExisting.blockingFingerprint) {
       if (legacyExisting.humanConfirmed || !manualConfirm) {
         await this.refreshPositionLayoutFromImage(job, legacyExisting, {
@@ -4418,12 +5331,9 @@ export class JobManager {
       return;
     }
     if (declaredCharacters.length && !characterImages.length) {
-      this.addEvent(
-        job,
-        "warning",
-        `开场人物（${declaredCharacters.join("、")}）没有可用角色参考图，跳过位置图合成——无人位置图无法锚定站位，反而误导第一段`,
+      throw new Error(
+        `开场人物（${declaredCharacters.join("、")}）没有可用角色参考图，任务停止——无人位置图无法锚定站位，缺人直接生成会漏摆人物。请在参考图面板补齐角色参考图后重跑；若人物名是剧本误判（如整句台词被当成人名），请先修正分段人物列表`,
       );
-      return;
     }
     // 早期复用（在调 LLM 重新描述之前）：人工确认过的位置图直接用；未确认但布局与场景底图未变的图先视觉校验，通过即自动采用
     const visionReady = Boolean(job.settings?.llm?.visionEnabled);
@@ -4526,7 +5436,7 @@ export class JobManager {
     this.addEvent(
       job,
       "opening_frame",
-      `【白膜】第一段没有起始帧，先由 LLM 整理开场人物位置关系，再合成定场参考图（场景：${sceneImage ? sceneImage.label : "按人物参考图生成"}；人物：${declaredCharacters.length ? declaredCharacters.join("、") : "无"}${unmatchedNames.length ? `；其中 ${unmatchedNames.join("、")} 未直接匹配参考图，由 LLM 绑定（可用标签：${characterImageLabels.join("、")}）` : ""}）`,
+      `${wmTag}第一段没有起始帧，先由 LLM 整理开场人物位置关系，再合成定场参考图（场景：${sceneImage ? sceneImage.label : "按人物参考图生成"}；人物：${declaredCharacters.length ? declaredCharacters.join("、") : "无"}${unmatchedNames.length ? `；其中 ${unmatchedNames.join("、")} 未直接匹配参考图，由 LLM 绑定（可用标签：${characterImageLabels.join("、")}）` : ""}）`,
     );
 
     let layoutBrief = "";
@@ -4564,20 +5474,20 @@ export class JobManager {
       this.addEvent(
         job,
         "opening_frame",
-        `【白膜】开场布局${described.screenSourced ? "由视觉模型从场景底图读出，标记锚定图中实物位置" : "按原文文本整理（视觉链路未启用或调用失败）"}`,
+        `${wmTag}开场布局${described.screenSourced ? "由视觉模型从场景底图读出，标记锚定图中实物位置" : "按原文文本整理（视觉链路未启用或调用失败）"}`,
       );
       if (described.fittedCam) {
         this.addEvent(
           job,
           "opening_frame",
-          `【白膜】场景相机已按门洞实测拟合（俯角${described.fittedCam.pitchDeg}°·视场${described.fittedCam.fovDeg}°·机位高${described.fittedCam.pos[1].toFixed(1)}m）——3D 白膜"场景机位"视图与底图透视逐点对齐`,
+          `${wmTag}场景相机已按门洞实测拟合（俯角${described.fittedCam.pitchDeg}°·视场${described.fittedCam.fovDeg}°·机位高${described.fittedCam.pos[1].toFixed(1)}m）——${relationAnchorEnabled ? "位置参考图" : "3D 白膜“场景机位”视图"}与底图透视逐点对齐`,
         );
       }
     } catch (error) {
       this.addEvent(
         job,
         "warning",
-        `【白膜】LLM 位置关系描述失败（${String(error.message || "").slice(0, 300)}）——绝不盲渲染 H3，改用默认站位白膜交人工摆放确认`,
+        `${wmTag}LLM 位置关系描述失败（${String(error.message || "").slice(0, 300)}）——绝不盲渲染 H3，改用默认站位${relationAnchorEnabled ? "布局" : "白膜"}交人工摆放确认`,
       );
       // 铁律：布局 LLM 挂了也必须先过白膜确认门再进 H3（用户要求"摆放人物位置至少先弹一次
       // 确认/微调窗口"）。默认站位只求结构合法（人物齐、画面中景散开），真摆位由用户在
@@ -4598,7 +5508,9 @@ export class JobManager {
         this.addEvent(
           job,
           "opening_frame",
-          `【白膜】已按默认站位生成白膜（${declaredCharacters.join("、")} 居中散开）——请在白膜确认窗内人工摆放/调朝向，确认后才开始 H3 抽帧`,
+          relationAnchorEnabled
+            ? `【布局】已按默认站位生成布局（${declaredCharacters.join("、")} 居中散开）——图片记忆模式跳过 3D 白膜确认，直接进入 H3 抽帧合成位置图`
+            : `【白膜】已按默认站位生成白膜（${declaredCharacters.join("、")} 居中散开）——请在白膜确认窗内人工摆放/调朝向，确认后才开始 H3 抽帧`,
         );
       }
     }
@@ -4698,13 +5610,14 @@ export class JobManager {
       this.addEvent(
         job,
         "opening_frame",
-        `【白膜】LLM 位置关系描述：${layoutBrief.slice(0, 500)}`,
+        `${wmTag}LLM 位置关系描述：${layoutBrief.slice(0, 500)}`,
       );
     }
     // 白膜确认门：开场在 H3 抽帧前先暂停，让用户确认/微调白膜站位（与位置图确认门独立）。
     // 布局＝TRELLIS 重建白膜 GLB＋视觉 LLM 人物站位（生成失败＝硬错误中止，不降级）。
     // 布局缺人物（missing）时会回落纯文字合成，不挂白膜门，避免白确认后被弃用。
-    if (blockingLayout && !blockingLayout.missing?.length) {
+    // 图片记忆模式：跳过白膜确认门（relationAnchor 与 3D 白膜互斥），直接进 H3 抽帧。
+    if (!relationAnchorEnabled && blockingLayout && !blockingLayout.missing?.length) {
       let wmGate = this.whiteMembraneGatePromise(job, sceneName);
       if (!wmGate) {
         const whiteMembrane = await this.generateSceneWhiteMembrane(job, sceneName, sceneImage);
@@ -4750,7 +5663,7 @@ export class JobManager {
           this.addEvent(
             job,
             "opening_frame",
-            `【白膜】已按结构化布局在场景底图上绘制站位标记（${blockingLayout.characters.map((item) => `${item.name}@${item.x}%,${item.y}%`).join("、")}），标记仅为合成指示，成品不得残留`,
+            `${wmTag}已按结构化布局在场景底图上绘制站位标记（${blockingLayout.characters.map((item) => `${item.name}@${item.x}%,${item.y}%`).join("、")}），标记仅为合成指示，成品不得残留`,
           );
         } catch (error) {
           this.addEvent(job, "warning", `站位标注底图绘制失败，退回纯文字布局：${error.message}`);
@@ -4904,7 +5817,15 @@ export class JobManager {
       }));
     }
 
-    if (job.options.inputMode === "screenplay") {
+    const isScreenplay = job.options.inputMode === "screenplay" || detectScreenplay(job.story);
+    if (isScreenplay) {
+      if (job.options.inputMode !== "screenplay") {
+        this.addEvent?.(
+          job,
+          "screenplay",
+          "检测到分镜剧本格式（片段/镜头/画面小节），已自动按「剧本直入」解析：尊重输入片段边界，台词按剧本直接归属",
+        );
+      }
       const parsed = parseScreenplay(job.story, { duration: job.options.defaultDuration });
       if (!parsed.segments.length) throw new Error("剧本解析失败：没有可用的场景内容");
       for (const segment of parsed.segments) segment.globalNotes = job.notes;
@@ -4932,6 +5853,10 @@ export class JobManager {
         images: job.images,
         settings: job.settings,
         duration: job.options.defaultDuration,
+        onProgress: (index, total) => {
+          if (job.progress) job.progress.detail = `导演细化 ${Math.min(index + 1, total)}/${total} 段`;
+          this.addEvent(job, "enriching", `导演细化 ${Math.min(index + 1, total)}/${total} 段`);
+        },
       });
       // 回写剧本权威字段：enrich 的 LLM 输出不得覆盖用户剧本里的站位/生图提示/台词/时间轴
       return enriched.map((segment, order) => {
@@ -4995,6 +5920,14 @@ export class JobManager {
       if (job.cancelled) break;
       const chunk = chunks[chunkIndex];
       const chunkBase = globalOffset + 1;
+      if (job.progress) {
+        job.progress.detail = `分段批 ${chunkIndex + 1}/${chunks.length}（第 ${chunkBase} 句起，已识别 ${allSegments.length} 段）…`;
+      }
+      this.addEvent?.(
+        job,
+        "segmenting_progress",
+        `分段批 ${chunkIndex + 1}/${chunks.length}（第 ${chunkBase} 句起，已识别 ${allSegments.length} 段）…`,
+      );
       const system = await basicSegmentationSystem(duration);
       const user = basicSegmentationUser({
         units: chunk,
@@ -5041,7 +5974,8 @@ export class JobManager {
           title: raw.title || `片段 ${allSegments.length + 1}`,
           summary: raw.summary || storyText.slice(0, 60),
           mode: ["文戏", "武戏", "九宫格"].includes(raw.mode) ? raw.mode : "文戏",
-          durationSeconds: Number(raw.durationSeconds) || duration,
+          // 时长以用户设置为准：LLM 只负责切内容边界，不允许它自行输出时长（否则会覆盖设置里的 defaultDuration）
+          durationSeconds: duration,
           scene: String(raw.scene || ""),
           newScene:
             allSegments.length === 0 ||
@@ -5086,13 +6020,27 @@ export class JobManager {
     }
     if (job.options.engine !== "demo") {
       const repaired = this.repairSegmentCoverage(allSegments, job.story);
+      // 过碎片段合并：相邻同场景且内容远低于容量的片段并成一个，减少总段数（剧本模式保留用户结构，不合并）
+      const { segments: mergedSegments, merged, messages } = mergeTinySegments(repaired, job.story);
+      if (merged) {
+        this.addEvent?.(
+          job,
+          "segmenting_progress",
+          `过碎片段合并 ${merged} 组（相邻同场景且内容远低于容量），段数 ${repaired.length} → ${mergedSegments.length}`,
+        );
+        for (const message of messages) this.addEvent?.(job, "segmenting_progress", message);
+      }
       return this.enrichSegments({
-        segments: repaired,
+        segments: mergedSegments,
         story: job.story,
         globalNotes: job.notes,
         images: job.images,
         settings: job.settings,
         duration: job.options.defaultDuration,
+        onProgress: (index, total) => {
+          if (job.progress) job.progress.detail = `导演细化 ${Math.min(index + 1, total)}/${total} 段`;
+          this.addEvent(job, "enriching", `导演细化 ${Math.min(index + 1, total)}/${total} 段`);
+        },
       });
     }
     return allSegments;
@@ -5109,7 +6057,12 @@ export class JobManager {
     let expectedStart = 1;
     let fillIndex = 0;
     for (const segment of sorted) {
-      const start = Math.max(1, Number(segment.startUnit) || expectedStart);
+      let start = Math.max(1, Number(segment.startUnit) || expectedStart);
+      if (start < expectedStart) {
+        // 与上一段重叠（分块重叠区的剧情被重复识别成段）：截断到 expectedStart，避免同一段原文被切进两段
+        start = expectedStart;
+      }
+      if (start > units.length) continue; // 完全被上一段覆盖，直接丢弃
       if (start > expectedStart) {
         const gapSize = start - expectedStart;
         if (gapSize <= 4 && fixed.length) {
@@ -5137,6 +6090,8 @@ export class JobManager {
         }
       }
       const end = Math.min(units.length, Number(segment.endUnit) || start);
+      if (end < start) continue; // 与上一段完全重叠，丢弃
+      const trimmed = start !== Math.max(1, Number(segment.startUnit) || start);
       const storyText = extractUnits(units, start, end);
       fixed.push({
         ...segment,
@@ -5145,6 +6100,7 @@ export class JobManager {
         storyText,
         ...dialogueFieldsFor(storyText, castNames),
         fitCheck: null,
+        needsReenrich: trimmed ? true : segment.needsReenrich,
       });
       expectedStart = end + 1;
     }
@@ -5506,6 +6462,7 @@ export class JobManager {
     duration,
     signal,
     checkContentFit = true,
+    onProgress,
   }) {
     const imageList = images || [];
     const castNames = collectCastNames(segments);
@@ -5523,6 +6480,7 @@ export class JobManager {
             cursor += 1;
             const segment = segments[index];
             try {
+              if (onProgress) onProgress(index, segments.length, segment);
               const segmentFreeCamera = isFreeCameraMode(
                 segment.globalNotes || globalNotes || "",
               );
@@ -5765,6 +6723,22 @@ export class JobManager {
       !useStart && !useContinuation && !isJobOpeningSegment && sceneAnchorSceneName
         ? imagesById.get(job.scenePositionAnchors?.[sceneAnchorSceneName]?.id) || null
         : null;
+    // 图片记忆（兜底启用）：仅当本段起始帧（上一段尾帧）看不全全员位置关系时才启用，
+    // 避免挤占 H3 参考名额（H3 最佳参考 6 张，9 张都用不过来）。
+    // 启用时优先带全景关系图（1 张）；无全景图时才补单人物位置图（≤2 张）。
+    const memoryAnchors =
+      useContinuation && Array.isArray(chainState?.relationAnchors) && chainState.relationAnchors.length
+        ? chainState.relationAnchors
+        : [];
+    const memoryFallbackEnabled =
+      useContinuation && memoryAnchors.length && chainState?.tailAnchorUsable !== true;
+    const relationAnchorImages = memoryFallbackEnabled
+      ? (() => {
+          const panorama = memoryAnchors.find((anchor) => anchor.memoryKind !== "person");
+          if (panorama) return [panorama];
+          return memoryAnchors.filter((anchor) => anchor.memoryKind === "person").slice(0, 2);
+        })()
+      : [];
     const visionImages = [];
     if (useStart && job.initialStartFramePath) {
       visionImages.push(job.initialStartFramePath);
@@ -5774,6 +6748,9 @@ export class JobManager {
     }
     if (sceneAnchor) {
       visionImages.push(path.join(UPLOADS_DIR, sceneAnchor.filename));
+    }
+    for (const anchorImage of relationAnchorImages) {
+      visionImages.push(path.join(UPLOADS_DIR, anchorImage.filename));
     }
     let result;
     const isActionMigratePrompt =
@@ -5833,6 +6810,9 @@ The background music of <Audio 1> is kept exactly as in the original reference.`
           previousSummary: previous?.nextStateSummary || previous?.summary || "",
           nextSummary: next?.nextStateSummary || next?.summary || "",
           freeCamera,
+          globalNotesOverride: agent.effectiveNotes(job, segment.globalNotes || job.notes, {
+            segmentIndex: job?.currentSegmentIndex ?? null,
+          }),
           refVideoText: hasRefVideo
             ? "本段视频无缝接续上一段：系统已把上一段结尾的真实画面和声音作为运动上下文锁定，本段开头的人物站位、朝向、接触关系和动作趋势会自动延续上一段结尾，不需要也不会引用 <Video 1>。提示词正文禁止出现“上一段”“上一段尾帧”“<Video 1>”等跨段措辞；本段只需专注描写从上一段结尾状态出发的新动作发展，身份、服装、场景一律以 <Picture N> 为准。本段结尾不能与开头帧完全相同或近乎静止地重复（画面必须有可感知的发展：人物动作、表演或镜头运动任一即可）；主角保持静止、仅靠环绕/推近/摇移等运镜推进并收尾的镜头是允许的。"
             : "",
@@ -5942,6 +6922,7 @@ The background music of <Audio 1> is kept exactly as in the original reference.`
       }
       try {
         const checked = await checkPromptLogic({
+          job,
           segment,
           promptBody: String(result.promptBody || "").trim(),
           settings: job.settings,
@@ -6009,8 +6990,22 @@ The background music of <Audio 1> is kept exactly as in the original reference.`
             .map((id) => foreignCharacterName(imagesById.get(id), castNames, segmentCharacters))
             .filter(Boolean),
         )];
-        if (maxPicture <= expectedPictures && !invalidIds.length && !foreignPicks.length) break;
+        // 图片记忆：每段最多引用 1 张全景锚点（上一段选出的记忆图）
+        const anchorPicks = uniqueOrderIds.filter(
+          (id) => imagesById.get(id)?.kind === "relationAnchor",
+        );
+        if (
+          maxPicture <= expectedPictures &&
+          !invalidIds.length &&
+          !foreignPicks.length &&
+          anchorPicks.length <= 1
+        ) break;
         const issues = [];
+        if (anchorPicks.length > 1) {
+          issues.push(
+            `imageOrder 同时引用了 ${anchorPicks.length} 张全景人物关系记忆图（图片记忆锚点），每段最多只能引用 1 张，只能保留最新的一张`,
+          );
+        }
         if (maxPicture > expectedPictures) {
           issues.push(
             `正文引用了 <Picture ${maxPicture}>，但你的 imageOrder 只有 ${uniqueOrderIds.length} 张普通参考图${useRef ? "（起始帧固定为 <Picture 1>，不计入 imageOrder）" : ""}，最多只能编号到 <Picture ${expectedPictures}>`,
@@ -6115,7 +7110,11 @@ The background music of <Audio 1> is kept exactly as in the original reference.`
       );
     }
 
-    const maxImages = Math.max(1, Number(job.options.maxRefImages || 9) - (useRef ? 1 : 0));
+    // 图片记忆图按张数占参考图预算：保证组合记忆（全景+单人）不被角色/场景图挤掉
+    const maxImages = Math.max(
+      1,
+      Number(job.options.maxRefImages || 9) - (useRef ? 1 : 0) + relationAnchorImages.length,
+    );
     const refs = [];
     if (useStart) {
       refs.push({
@@ -6162,6 +7161,19 @@ The background music of <Audio 1> is kept exactly as in the original reference.`
         sceneAnchor,
         `人物位置关系参考：${sceneAnchor.label || "位置关系图"}交代本段所在场景「${sceneAnchorSceneName}」的人物站位、朝向与空间布局，人物身份与外观以角色参考图为准`,
       );
+    }
+    // 图片记忆：逐张注入记忆库（全景关系图 + 单人物位置图），记录各张记忆的语义角色
+    const relationAnchorRefIndexes = [];
+    for (const anchorImage of relationAnchorImages) {
+      pushRef(
+        anchorImage,
+        anchorImage.memoryKind === "person"
+          ? `单人物位置记忆（上一段图片记忆）：本段「${anchorImage.subjects?.join("、") || "该角色"}」的最新位置（站在哪、面向哪）以此图为准并保持，人物身份与外观以角色参考图为准`
+          : `全景人物关系记忆（上一段图片记忆）：本段人物站位、朝向、相对方位以此图为准并全程保持，人物身份与外观以角色参考图为准`,
+      );
+      if (refs.length && refs[refs.length - 1].id === anchorImage.id) {
+        relationAnchorRefIndexes.push(refs.length - 1);
+      }
     }
     const sceneImages = imageList.filter((image) => image.kind === "scene");
     const sceneText = String(segment.scene || "").toLowerCase();
@@ -6272,6 +7284,21 @@ The background music of <Audio 1> is kept exactly as in the original reference.`
     const positionHeader = positionAnchor
       ? "Position reference: <Picture 1> is THE authoritative spatial layout of this segment — who is where, in what pose, facing which direction, and the key furniture anchors around them. Read that layout from <Picture 1> and keep it fixed in every shot; do not re-invent placement. Character identity, clothing and appearance follow the character reference images. It is not a mandatory literal first frame — the opening camera may frame freely.\n\n位置关系参考：<Picture 1> 是本段唯一权威空间布局：谁在哪、什么姿势、朝向哪里、周围参照物。每个镜头都遵守该布局，不得重新发明站位；人物身份与服装以角色参考图为准。它不是强制首帧——开场机位可自由取景，但图中空间关系必须全程保持。\n\n"
       : "";
+    const relationAnchorHeader =
+      relationAnchorRefIndexes.length
+        ? `图片记忆（上一段传下的记忆图，组合起来才是本段的完整人物站位记忆）：\n${relationAnchorRefIndexes
+            .map((refIndex, slot) => {
+              const anchor = relationAnchorImages[slot];
+              return `- <Picture ${
+                refIndex + 1
+              }>（${anchor?.memoryKind === "person" ? `单人物位置：${anchor.subjects?.join("、") || "该角色"}` : "全景关系"}）：${
+                anchor?.memoryKind === "person"
+                  ? `记录「${anchor.subjects?.join("、") || "该角色"}」上一段的最新位置——他站在哪、面向哪、与场景参照物的相对关系以此图为准；本段他持续在场时位置保持稳定，位置变化必须通过可见的移动/入场动作完成。`
+                  : `记录本场景权威的全员站位（谁在哪、面向哪、相对方位），本段必须全程保持稳定；缺席后重新出场的人物经可见入场动作或蒙太奇过渡进入画面，禁止凭空瞬移进站位；若本段剧情根本性改变站位，变化必须通过可见过渡动作完成。`
+              }`
+            })
+            .join("\n")}\n\n`
+        : "";
     const gazeConstraint =
       "Gaze hard constraint: no character ever looks at the camera or into the lens. Every character's eyes lock onto a concrete in-scene target — the interaction partner's face, the ongoing action, the object being touched, or an off-screen sound source; when several characters share the frame they look at each other, listeners look at speakers. Characters never perform for the viewer.\n\n视线硬约束：禁止任何人物看向镜头或直视观众；每人的视线必须落在具体目标——互动对象的脸、正在发生的动作、被触碰的物体、事件方向或画外声源方向；多人同框时互相对看，倾听者看向说话者。人物永不对观众表演。\n\n";
     const allDialogueSources = [
@@ -6351,7 +7378,7 @@ The background music of <Audio 1> is kept exactly as in the original reference.`
     // 动作、运镜、节奏全部由 <Video 1> 参考视频决定，文戏约束反而会与参考视频打架
     const constraintPrefix = isActionMigratePrompt
       ? continuityHeader
-      : `${continuityHeader}${positionHeader}${videoContinuity}${voiceoverConstraint}${innerConstraint}${deliveryConstraint}${speakerConstraint}${gazeConstraint}${tailFrameConstraint}${spatialConstraint}`;
+      : `${continuityHeader}${positionHeader}${relationAnchorHeader}${videoContinuity}${voiceoverConstraint}${innerConstraint}${deliveryConstraint}${speakerConstraint}${gazeConstraint}${tailFrameConstraint}${spatialConstraint}`;
     const finalPrompt = `${constraintPrefix}${promptBody}`.trim();
     // 保险丝：提示词若引用了超出参考图数量的 <Picture N>，立即大声失败而不是静默错位
     const pictureTags = finalPrompt.match(/<Picture\s+(\d+)>/gi) || [];
@@ -6390,10 +7417,10 @@ The background music of <Audio 1> is kept exactly as in the original reference.`
     };
   }
 
-  async runSegment(job, segment, index, promptResult, worker = null) {
+  async runSegment(job, segment, index, promptResult, worker = null, options = {}) {
     const workerBaseUrl = worker?.baseUrl || job.settings.comfyui?.baseUrl;
     const group = gpuGroupForUrl(workerBaseUrl);
-    return await withGpuQueue(group, () => this.runSegmentInner(job, segment, index, promptResult, worker), {
+    return await withGpuQueue(group, () => this.runSegmentInner(job, segment, index, promptResult, worker, options), {
       label: `视频渲染·${worker?.name || "主节点"}`,
       onQueued: ({ ahead }) =>
         this.addEvent(
@@ -6539,7 +7566,14 @@ The background music of <Audio 1> is kept exactly as in the original reference.`
     return { ok: true };
   }
 
-  async runSegmentInner(job, segment, index, promptResult, worker = null) {
+  async runSegmentInner(job, segment, index, promptResult, worker = null, options = {}) {
+    // 极速验证渲染（pass="validate"）：只产出用于 vLLM 校验的快速草稿，不走正式档位、不导出输出目录。
+    // 开启 fastValidate 后，链循环先跑验证渲染→校验→通过后再以 pass="final" 按正式档位生成正片。
+    const validatePass =
+      options.pass === "validate" &&
+      job.options.engine !== "demo" &&
+      job.settings?.generation?.fastValidate === true;
+    const genSettings = job.settings?.generation || {};
     // 3D白膜预演运镜参考：任务目录里有 camera_seg_NN 视频且本段无视频接续时，注入为 <Video 1>（幂等，重试不重复加）。
     if (job.options.engine !== "demo" && promptResult && Array.isArray(promptResult.refVideos)) {
       const hasPreviewRef = promptResult.refVideos.some((video) => video?.source === "cameraPreview");
@@ -6803,6 +7837,9 @@ The background music of <Audio 1> is kept exactly as in the original reference.`
       }
     }
     const replayRender = Boolean(job.options.hqFrom);
+    // 二采关闭（quality=fast）＝草稿直出，标记 fastQuality 供高清直出复用为运镜参考。
+    // 注意：极速模式下线时曾误删该声明，导致渲染写 replay 文件抛 ReferenceError，此处补回。
+    const fastQuality = job.settings?.generation?.quality === "fast";
     let contextLatentClipIndex = null;
     const wantsLatentChain =
       !replayRender &&
@@ -6848,13 +7885,23 @@ The background music of <Audio 1> is kept exactly as in the original reference.`
       jobId: job.id,
       segmentIndex,
       outputBaseName,
-      quality: job.settings?.generation?.quality,
+      // 极速验证：固定极速草稿直出（不二采不放大），步数/分辨率用验证参数压到最快，
+      // 用独立验证模板（validateTemplate，同节点结构的快模板）；正式渲染沿用用户档位。
+      quality: validatePass ? "fast" : job.settings?.generation?.quality,
+      upscale: validatePass ? false : job.settings?.generation?.upscale === true,
       aspectRatio: job.settings?.generation?.aspectRatio,
-      draftMegapixels: job.settings?.generation?.draftMegapixels,
+      draftMegapixels: validatePass
+        ? genSettings.validateMegapixels ?? 0.25
+        : job.settings?.generation?.draftMegapixels,
       finalMegapixels: job.settings?.generation?.finalMegapixels,
-      loraChain,
+      draftSteps: validatePass ? genSettings.validateSteps ?? 2 : undefined,
+      loraChain: validatePass
+        ? { mystic: 0.5, turbo: 1.0, wushu: 0.3 }
+        : loraChain,
       contextLatentClipIndex,
-      saveLatent: !replayRender,
+      saveLatent: validatePass ? false : !replayRender,
+      templateName: validatePass ? genSettings.validateTemplate || undefined : undefined,
+      onEvent: (m) => this.addEvent(job, "warning", m),
     });
     const adaptedWorkflow = await this.adaptWorkflowForWorker(job, client, worker, workflow);
     const promptId = await client.submit(adaptedWorkflow);
@@ -6909,7 +7956,8 @@ The background music of <Audio 1> is kept exactly as in the original reference.`
       this.addEvent(job, "warning", "未在输出中找到尾帧图，将继续沿用上一段尾帧");
     }
 
-    if (job.options.engine !== "demo" && job.settings?.generation?.technicalQc !== false) {
+    // 极速验证渲染跳过技术质检：QC 针对最终正片（正式渲染时做），验证视频只用于视觉校验。
+    if (!validatePass && job.options.engine !== "demo" && job.settings?.generation?.technicalQc !== false) {
       let qc = null;
       try {
         qc = await runTechnicalQc(videoPath, { expectedSeconds: segmentSeconds });
@@ -6974,13 +8022,16 @@ The background music of <Audio 1> is kept exactly as in the original reference.`
     );
     let outputVideoPath = null;
     let outputLastFramePath = null;
-    try {
-      outputVideoPath = await exportFile(job.settings, job.id, `${outputBaseName}${videoExt}`, videoPath);
-      if (lastFramePath) {
-        outputLastFramePath = await exportFile(job.settings, job.id, `尾帧_${outputBaseName}${frameExt}`, lastFramePath);
+    // 极速验证渲染不导出输出目录（只留任务目录内的验证视频供抽帧校验），正式渲染才导出正片。
+    if (!validatePass) {
+      try {
+        outputVideoPath = await exportFile(job.settings, job.id, `${outputBaseName}${videoExt}`, videoPath);
+        if (lastFramePath) {
+          outputLastFramePath = await exportFile(job.settings, job.id, `尾帧_${outputBaseName}${frameExt}`, lastFramePath);
+        }
+      } catch (error) {
+        this.addEvent(job, "warning", `保存到输出目录失败：${error.message}`);
       }
-    } catch (error) {
-      this.addEvent(job, "warning", `保存到输出目录失败：${error.message}`);
     }
     return {
       segmentIndex,
@@ -6999,6 +8050,7 @@ The background music of <Audio 1> is kept exactly as in the original reference.`
       outputLastFramePath,
       startFrameUsed: promptResult.startFrameRequired,
       comfyPromptId: promptId,
+      isValidatePass: validatePass || undefined,
     };
   }
 

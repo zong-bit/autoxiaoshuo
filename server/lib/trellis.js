@@ -20,10 +20,14 @@ const ROOT = path.resolve(__dirname, "../..");
 const PY_3080 = "E:\\ComfyUI_TRELLIS\\.venv\\Scripts\\python.exe";
 const SCENE_SCRIPT = path.join(ROOT, "scripts/run-trellis-scene.mjs");
 const CHAR_SCRIPT = path.join(ROOT, "scripts/run-trellis-character.mjs");
+const MV_SCRIPT = path.join(ROOT, "scripts/run-trellis-multiview.mjs");
+const RIG_SCRIPT = path.join(ROOT, "scripts/rig-character.mjs");
 const SPLIT_SCRIPT = path.join(ROOT, "scripts/split-role-sheet.py");
 const GEN_DIR = path.join(ROOT, "data/generated");
 const SCENE_DIR = path.join(GEN_DIR, "trellis_scene");
 const CHAR_DIR = path.join(GEN_DIR, "trellis_character");
+const MV_DIR = path.join(GEN_DIR, "trellis_multiview");
+const RIG_DIR = path.join(GEN_DIR, "trellis_rig");
 const CHAR_VIEWS_DIR = path.join(GEN_DIR, "trellis_character_views");
 
 async function ensureDir(d) {
@@ -64,6 +68,27 @@ function comfyEnv(comfyUrl) {
   };
 }
 
+// 空闲管理：TRELLIS ComfyUI(8288) 空闲 15min 自动 /free 释放显存、60min 自动关闭（trellis-watchdog.py）。
+// 这里在提交前确保 8288 可达：不可达则调 watchdog(8299) /start 自动拉起，避免用户手动开。
+async function ensureTrellisUp(comfyUrl) {
+  const base = comfyUrl || process.env.TRELLIS_COMFY_URL || "http://127.0.0.1:8288";
+  try {
+    const r = await fetch(`${base}/system_stats`, { signal: AbortSignal.timeout(4000) });
+    if (r.ok) return;
+  } catch {}
+  const ctrl = base.replace(/:\d+$/, ":8299");
+  let err = `TRELLIS ComfyUI 不可达(${base})`;
+  try {
+    const r = await fetch(`${ctrl}/start`, { method: "POST", signal: AbortSignal.timeout(200000) });
+    const j = await r.json();
+    if (j && j.ok) return;
+    err = (j && j.error) || err;
+  } catch (e) {
+    err += `，watchdog 自动启动失败: ${e.message}`;
+  }
+  throw new Error(err);
+}
+
 // Trellis2PreProcessImage 对 RGB 图（无第 4 通道）直接索引 alpha 会崩；上送前统一转不透明 RGBA。
 // 用服务端 sharp（两台机器都有）转换，runner 内的 venv 转换只作兜底，机器无关。
 async function ensureRgbaPng(file) {
@@ -86,6 +111,7 @@ export async function runTrellisScene(imagePath, options = {}) {
   const outBase = `${base}_${Date.now()}`;
   const faces = Number(options.targetFaces) || 15000;
   const rgbaPath = await ensureRgbaPng(imagePath);
+  await ensureTrellisUp(options.comfyUrl);
   const { stdout } = await execFileP("node", [SCENE_SCRIPT, rgbaPath, outBase, String(faces)], {
     timeout: options.timeout || 30 * 60 * 1000,
     maxBuffer: 16 * 1024 * 1024,
@@ -120,6 +146,9 @@ export async function ensureTrellisScene(imagePath, options = {}) {
   if (!cached) {
     const faces = Number(options.targetFaces) || 15000;
     const rgbaPath = await ensureRgbaPng(imagePath);
+    // 与 runTrellisScene 一致：提交前确保 8288 可达（不可达则 watchdog 自动拉起），
+    // 否则 8288 空闲被关后主流程会直接卡在脚本 waitComfy 报"不可达"。
+    await ensureTrellisUp(options.comfyUrl);
     await execFileP("node", [SCENE_SCRIPT, rgbaPath, base, String(faces)], {
       timeout: options.timeout || 30 * 60 * 1000,
       maxBuffer: 16 * 1024 * 1024,
@@ -180,6 +209,7 @@ export async function runTrellisCharacter(input, options = {}) {
   }
   await ensureDir(CHAR_DIR);
   const base = options.fixedBase || path.join(CHAR_DIR, `${safeName(options.name || "character")}_${Date.now()}`);
+  await ensureTrellisUp(options.comfyUrl);
   const { stdout } = await execFileP("node", [CHAR_SCRIPT, views[0], views[1], views[2], views[3], base, String(faces), String(Number(options.textureSize) || 2048), String(height)], {
     timeout: options.timeout || 30 * 60 * 1000,
     maxBuffer: 16 * 1024 * 1024,
@@ -230,6 +260,110 @@ export async function ensureTrellisCharacter(roleSheetPath, options = {}) {
   };
 }
 
+// 房间：双视角(前/后)联合重建 → 白膜 OBJ + 烘焙贴图 GLB（层高归一，含内间）
+export async function runTrellisMultiview(frontPath, backPath, options = {}) {
+  if (!frontPath || !backPath) throw new Error("缺少 frontPath/backPath");
+  await fs.access(frontPath);
+  await fs.access(backPath);
+  await ensureDir(MV_DIR);
+  const base = path.join(MV_DIR, safeName(options.name || "room"));
+  const outBase = options.fixedBase || `${base}_${Date.now()}`;
+  const faces = Number(options.targetFaces) || 15000;
+  const texSize = Number(options.textureSize) || 2048;
+  const frontRgba = await ensureRgbaPng(frontPath);
+  const backRgba = await ensureRgbaPng(backPath);
+  await ensureTrellisUp(options.comfyUrl);
+  const { stdout } = await execFileP("node", [MV_SCRIPT, frontRgba, backRgba, outBase, String(faces), String(texSize)], {
+    timeout: options.timeout || 30 * 60 * 1000,
+    maxBuffer: 16 * 1024 * 1024,
+    env: comfyEnv(options.comfyUrl),
+  });
+  const objPath = outBase + ".obj";
+  const glbPath = outBase + "_tex.glb";
+  await fs.access(objPath);
+  await fs.access(glbPath);
+  return { objPath, glbPath, stdout: stdout.slice(-3000), kind: "multiview" };
+}
+
+// 房间白膜（带缓存）：同一组双视角只重建一次，产物按名落盘复用。
+export async function ensureTrellisMultiview(frontPath, backPath, options = {}) {
+  if (!frontPath || !backPath) throw new Error("缺少 frontPath/backPath");
+  await fs.access(frontPath);
+  await fs.access(backPath);
+  await ensureDir(MV_DIR);
+  const key = safeName(options.name || "room");
+  const base = path.join(MV_DIR, key);
+  const objPath = base + ".obj";
+  const glbPath = base + "_tex.glb";
+  const metaPath = base + "_tex.json";
+  let cached = false;
+  try {
+    await fs.access(glbPath);
+    await fs.access(metaPath);
+    cached = true;
+  } catch {
+    cached = false;
+  }
+  if (!cached) {
+    await runTrellisMultiview(frontPath, backPath, { ...options, name: null, fixedBase: base });
+  }
+  await fs.access(glbPath);
+  await fs.access(objPath);
+  let meta = {};
+  try {
+    meta = JSON.parse(await fs.readFile(metaPath, "utf8"));
+  } catch {}
+  return {
+    glbPath,
+    objPath,
+    glbUrl: await mediaUrl(glbPath),
+    objUrl: await mediaUrl(objPath),
+    cached,
+    meta,
+    kind: "multiview",
+  };
+}
+
+// 人物动作绑定：静态角色 GLB + Quaternius 动作库(53骨骼+46动画) → 带骨骼+动画的 GLB。
+// 依赖 Blender 便携版(W:\Blender) 与动作库(W:\data\pose_library)，均在 4080 本地；
+// 通过 scripts/rig-character.mjs 无头调用 Blender 做权重转移绑定。
+export async function runCharacterRig(inputGlb, options = {}) {
+  if (!inputGlb) throw new Error("缺少 inputGlb");
+  await fs.access(inputGlb);
+  await ensureDir(RIG_DIR);
+  const base = path.join(RIG_DIR, safeName(options.name || path.basename(inputGlb).replace(/\.[^.]+$/, "")));
+  const outGlb = options.fixedBase ? `${options.fixedBase}_rig.glb` : `${base}_${Date.now()}_rig.glb`;
+  const height = Number(options.height) || 1.75;
+  const { stdout } = await execFileP("node", [RIG_SCRIPT, inputGlb, outGlb, String(height)], {
+    timeout: options.timeout || 20 * 60 * 1000,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  await fs.access(outGlb);
+  return { glbPath: outGlb, stdout: stdout.slice(-3000), kind: "rig" };
+}
+
+// 人物动作绑定（带缓存）：同一角色 GLB 只绑定一次，产物按名落盘复用。
+export async function ensureCharacterRig(inputGlb, options = {}) {
+  if (!inputGlb) throw new Error("缺少 inputGlb");
+  await fs.access(inputGlb);
+  await ensureDir(RIG_DIR);
+  const key = safeName(options.name || path.basename(inputGlb).replace(/\.[^.]+$/, ""));
+  const base = path.join(RIG_DIR, key);
+  const glbPath = base + "_rig.glb";
+  let cached = false;
+  try {
+    await fs.access(glbPath);
+    cached = true;
+  } catch {
+    cached = false;
+  }
+  if (!cached) {
+    await runCharacterRig(inputGlb, { ...options, name: null, fixedBase: base });
+  }
+  await fs.access(glbPath);
+  return { glbPath, glbUrl: await mediaUrl(glbPath), cached, kind: "rig" };
+}
+
 async function listDir(d, kind) {
   let entries;
   try {
@@ -263,7 +397,7 @@ async function listDir(d, kind) {
 }
 
 export async function listTrellisModels() {
-  return [...(await listDir(SCENE_DIR, "scene")), ...(await listDir(CHAR_DIR, "character"))];
+  return [...(await listDir(SCENE_DIR, "scene")), ...(await listDir(CHAR_DIR, "character")), ...(await listDir(MV_DIR, "multiview"))];
 }
 
 // ---- 图库图片 ↔ TRELLIS 3D 资产关联（参考图卡片 3D 标记用）----

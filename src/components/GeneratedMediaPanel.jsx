@@ -10,6 +10,7 @@ import {
   Loader2,
   ChevronDown,
 } from "lucide-react";
+import { mediaUrl } from "../lib/url.js";
 
 const MODE_CLASS = {
   文戏: "mode-drama",
@@ -37,6 +38,7 @@ export default function GeneratedMediaPanel({
   repairingTail,
   onDeleteJob,
   deletingJobIds = [],
+  readOnly = false,
 }) {
   const items = [];
   for (const job of jobs) {
@@ -84,7 +86,7 @@ export default function GeneratedMediaPanel({
                     </span>
                     <button
                       className="secondary-button compact-action danger-action"
-                      disabled={busy || deleting}
+                      disabled={readOnly || busy || deleting}
                       title={
                         busy
                           ? "任务运行中，请先取消"
@@ -120,9 +122,9 @@ export default function GeneratedMediaPanel({
                 </summary>
                 <div className="media-preview">
                   {result.videoUrl && isVideoUrl(result.videoUrl) ? (
-                    <video src={result.videoUrl} controls preload="metadata" />
+                    <video src={mediaUrl(result.videoUrl)} controls preload="metadata" />
                   ) : result.previewImageUrl ? (
-                    <img src={result.previewImageUrl} alt={`片段 ${result.segmentIndex} 预览`} />
+                    <img src={mediaUrl(result.previewImageUrl)} alt={`片段 ${result.segmentIndex} 预览`} />
                   ) : (
                     <div className="media-placeholder">
                       <Clapperboard size={26} />
@@ -134,7 +136,7 @@ export default function GeneratedMediaPanel({
                   {result.videoUrl && (
                     <a
                       className="media-open-original"
-                      href={result.videoUrl}
+                      href={mediaUrl(result.videoUrl)}
                       target="_blank"
                       rel="noreferrer"
                       title="按原始分辨率打开视频"
@@ -147,7 +149,7 @@ export default function GeneratedMediaPanel({
                     <div className="media-repair-row">
                       <button
                         className="secondary-button compact-action"
-                        disabled={Boolean(repairingTail)}
+                        disabled={readOnly || Boolean(repairingTail)}
                         onClick={() => onRepairTailFrame(result)}
                       >
                         <WandSparkles size={13} />
@@ -162,7 +164,7 @@ export default function GeneratedMediaPanel({
                       尾帧
                     </span>
                     {result.lastFrameUrl ? (
-                      <img src={result.lastFrameUrl} alt={`片段 ${result.segmentIndex} 尾帧`} />
+                      <img src={mediaUrl(result.lastFrameUrl)} alt={`片段 ${result.segmentIndex} 尾帧`} />
                     ) : (
                       <span className="no-frame">未保存</span>
                     )}

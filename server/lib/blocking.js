@@ -3,11 +3,21 @@ import path from "node:path";
 import fs from "node:fs/promises";
 import crypto from "node:crypto";
 import { floorToScreen, screenToFloorAtHeight, projectRotation, depthFromFloorY, migrateLayoutProjection, PROJ_MODE, PROJ_GROUND, projectorFor } from "../../shared/layoutProjection.js";
+import { CHARACTER_ACTION_NAMES, actionLabel } from "../../shared/characterActions.js";
 
 const POSE_OPTIONS = ["standing", "lying", "sitting"];
 const DEPTH_OPTIONS = ["foreground", "midground", "background"];
 const PALETTE = ["#ff3b30", "#007aff", "#34c759", "#ff9500", "#af52de"];
 const COLOR_NAMES = ["红色", "蓝色", "绿色", "橙色", "紫色"];
+
+// 动作归一化：只认动作目录里的合法名；躺姿不套动画（3D 用放倒+翻身渲染），坐姿缺省坐待机。
+function normalizeAction(value, pose) {
+  const raw = String(value || "").trim();
+  if (pose === "lying") return null;
+  if (CHARACTER_ACTION_NAMES.includes(raw)) return raw;
+  if (pose === "sitting") return "Sitting_Idle_Loop";
+  return "Idle_Loop";
+}
 
 export function markerColorName(index) {
   return COLOR_NAMES[index % COLOR_NAMES.length];
@@ -71,6 +81,7 @@ export function normalizeBlockingLayout(raw, knownCharacters = [], options = {})
     if (!name || seen.has(name)) continue;
     seen.add(name);
     const pose = normalizePose(item?.pose);
+    const action = normalizeAction(item?.action, pose);
     const rotation = clampRotation(item?.rotation ?? item?.facing);
     const lying = pose === "lying";
     const headDirectionRaw = item?.headDirection ?? item?.headDir ?? item?.head;
@@ -124,6 +135,7 @@ export function normalizeBlockingLayout(raw, knownCharacters = [], options = {})
       depth: screenFirst || hasFloor ? depthFromFloorY(floorY) : normalizeDepth(item?.depth),
       refLabel: String(item?.refLabel || "").trim(),
       headDirection,
+      ...(action ? { action } : {}),
       ...(lying ? { floorHeadDirection: clampRotation(item?.floorHeadDirection ?? headDirection) } : {}),
       lyingFace,
       ...(h > 0 ? { h: Math.round(h * 100) / 100 } : {}),
@@ -362,6 +374,7 @@ export function layoutToText(layout) {
       item.h && item.h > 0.05
         ? `，位于离地约 ${item.h} 米处（如台面/床面上）`
         : "";
+    const actionText = item.action ? `，动作：${actionLabel(item.action)}` : "";
     const doorText = item.insideDoor
       ? (() => {
           const bounds = nearestDoor(layout, item);
@@ -370,7 +383,7 @@ export function layoutToText(layout) {
           return `，在门洞（x${Math.round(bounds.x0)}-${Math.round(bounds.x1)}%、y${Math.round(bounds.y0)}-${Math.round(bounds.y1)}%）内偏深处侧——人物必须画在门洞开口里靠深处（脚部坐标落在 x${Math.round(zone.x0)}-${Math.round(zone.x1)}%、y${Math.round(zone.y0)}-${Math.round(zone.y1)}% 区域），是透过门洞看到的较小身影，不得站在洞口近端挡门洞`;
         })()
       : "";
-    return `${index + 1}. ${item.name}：${poseLabel(item.pose)}姿，${sceneArea}${doorText}，${orientation}${elevation}${item.refLabel ? `，对应参考图「${item.refLabel}」` : ""}`;
+    return `${index + 1}. ${item.name}：${poseLabel(item.pose)}姿，${sceneArea}${doorText}，${orientation}${elevation}${actionText}${item.refLabel ? `，对应参考图「${item.refLabel}」` : ""}`;
   });
   const anchorLines = (layout.anchors || []).map((item) => {
     const sizeText =

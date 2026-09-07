@@ -1,5 +1,5 @@
 import { useRef } from "react";
-import { BookOpen, FileText, WandSparkles, Save, Trash2, ScanSearch } from "lucide-react";
+import { BookOpen, FileText, WandSparkles, Save, Trash2, ScanSearch, StopCircle } from "lucide-react";
 
 export default function StoryPanel({
   story,
@@ -12,8 +12,10 @@ export default function StoryPanel({
   onDurationChange,
   onGenerateSegments,
   segmenting,
+  onStopSegmenting,
   onAuditScript,
   auditing,
+  onStopAuditing,
   projects = [],
   activeProjectId,
   onSaveProject,
@@ -92,7 +94,7 @@ export default function StoryPanel({
       <div className="panel-body">
         {inputMode === "screenplay" && (
           <div className="screenplay-hint">
-            支持两种写法：① 完整分镜剧本（推荐）——开头放「## 全剧角色简表」表格（角色/性别/年龄/外貌），场景用「# 场景一：名称（0-60秒）」+「&gt; 场景风格」，片段用「## 片段1（0-10秒）：标题」，内含「镜头分解/站位关系/动作表现/台词/表情」小节——角色表和场景风格会自动生成设定图与环境图，站位直接进位置图；② 朴素剧本——场景标题单独一行，对白写「角色名：台词」，括号标注（画外音）（心声）。台词说话人一律按剧本直接归属。
+            支持两种写法：① 完整分镜剧本（推荐）——开头放「## 全剧角色简表」表格（角色/性别/年龄/外貌），场景用「# 场景一：名称」+「&gt; 场景风格」，片段用「## 片段1：标题」（括号里的时间轴可写可不写，实际每段时长以设置里的默认时长为准），内含「镜头分解/站位关系/动作表现/台词/表情」小节——角色表和场景风格会自动生成设定图与环境图，站位直接进位置图；② 朴素剧本——场景标题单独一行，对白写「角色名：台词」，括号标注（画外音）（心声）。台词说话人一律按剧本直接归属。
           </div>
         )}
         <textarea
@@ -197,8 +199,22 @@ export default function StoryPanel({
           </button>
         </div>
         {(segmenting || auditing) && (
-          <div className="indeterminate-progress">
-            <div />
+          <div className="busy-row">
+            <div className="indeterminate-progress">
+              <div />
+            </div>
+            {segmenting && (
+              <button className="danger-button stop-mini" onClick={onStopSegmenting}>
+                <StopCircle size={13} />
+                停止分段
+              </button>
+            )}
+            {auditing && (
+              <button className="danger-button stop-mini" onClick={onStopAuditing}>
+                <StopCircle size={13} />
+                停止预审
+              </button>
+            )}
           </div>
         )}
       </div>

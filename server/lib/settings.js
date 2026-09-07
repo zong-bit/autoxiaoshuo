@@ -13,6 +13,11 @@ const DEFAULT_SETTINGS = {
   app: {
     demoMode: false,
   },
+  // 访问鉴权：adminKey 非空时，写操作（POST/PUT/PATCH/DELETE）需 X-Admin-Key 头匹配。
+  // 留空＝单机全开放（行为不变）。用于多机连接时区分「操作模式 / 浏览模式」。
+  access: {
+    adminKey: "",
+  },
   llm: {
     baseUrl: "https://api.openai.com/v1",
     apiKey: "",
@@ -56,17 +61,53 @@ const DEFAULT_SETTINGS = {
     autoRepairTailFrame: false,
     validateTailFrame: true,
     validateProcess: true,
+    // 图片记忆：过程/尾帧校验时选出一张全景人物关系图（锚点）传给下一段稳定站位；
+    // 与 TRELLIS 3D 白膜建模链二选一，开启后自动跳过白膜（二者只能二选其一）
+    relationAnchor: false,
+    // 极速验证：先用极速工作流（独立验证模板＋极速参数）渲染验证版，vLLM 校验通过后
+    // 再按正式档位（quality/upscale 等）重新生成正片；校验失败只重试极速验证，不浪费正式渲染。
+    // 与正式链互不干扰（验证链/正式链各自独立工作流与参数，可分别指派节点）。
+    fastValidate: false,
+    // 验证模板文件名（server/templates/ 下，需与正式模板同节点结构；为空＝用正式模板＋极速参数）
+    validateTemplate: "",
+    // 验证渲染参数（极速）：步数越低越快（但动作可能不完整）、分辨率越低越快（但校验识别变弱）
+    validateSteps: 2,
+    validateMegapixels: 0.25,
+    // 验证节点：验证渲染固定提交到指定渲染节点（按节点名/主渲染节点），正片仍走场景链节点池；
+    // 留空＝验证跟随当前链节点（与正片同一台机，串行）。
+    validateWorker: "",
     technicalQc: true,
     pipeline: "minimal",
     useRefVideo: false,
     outputDir: "",
     voiceRefAudio: "",
-    quality: "final",
+    // 二采（精修采样）开关：fast＝关闭（草稿直出，默认）；final＝开启（草稿+精修双采样）
+    quality: "fast",
+    // 高清放大开关：潜空间 3D 放大 1.5x（独立于二采，默认关闭）
+    upscale: false,
     aspectRatio: "16:9 (Widescreen)",
     draftMegapixels: 0.5,
     finalMegapixels: 0.9,
     // draftFrame＝H3 视频抽帧单轨（位置最可靠）；compare＝双轨并行评审；imageEdit＝图片编辑单轨（已弃用，位置偏差大）
     positionMode: "draftFrame",
+  },
+  // 总控 Agent（总导演）：任务级长上下文助手。默认惰性——只在用户主动对话或两个兜底
+  // 卡壳点（位置图连做 N 版不过、极速验证反复不过）才激活，平时零 token 消耗。
+  // 模型走独立云端入口（OpenAI 兼容），与本地 vLLM 完全隔离。
+  agent: {
+    enabled: false,
+    baseUrl: "",
+    apiKey: "",
+    model: "",
+    temperature: 0.7,
+    maxTokens: 2048,
+    timeoutMs: 120000,
+    dialogueRetention: 6, // 对话原文保留轮数（1轮＝一问一答），更早的压进摘要
+    summaryMaxChars: 4000, // 滚动摘要字数上限
+    maxContextChars: 12000, // 最大上下文窗口（摘要+原文总字数），超限自动压缩
+    directivesMaxChars: 1200, // 注入下游的指令块字数上限
+    maxImages: 4, // 每次对话/求助最多带图数
+    consultOnFallback: true, // 两个卡壳点是否自动求助总控
   },
   // 统一并发节点清单（视频/生图/未来类型通吃）：
   // 每条 {id,name,type,baseUrl,enabled,primary,kinds,modelReplacements}。
@@ -192,6 +233,7 @@ export async function loadSettings() {
   }
   const settings = {
     app: { ...DEFAULT_SETTINGS.app, ...(saved.app || {}) },
+    access: { ...DEFAULT_SETTINGS.access, ...(saved.access || {}) },
     llm: {
       ...DEFAULT_SETTINGS.llm,
       ...(saved.llm || {}),
@@ -201,12 +243,13 @@ export async function loadSettings() {
     imageComfyui: { ...DEFAULT_SETTINGS.imageComfyui, ...(saved.imageComfyui || {}) },
     trellis: { ...DEFAULT_SETTINGS.trellis, ...(saved.trellis || {}) },
     generation: { ...DEFAULT_SETTINGS.generation, ...(saved.generation || {}) },
+    agent: { ...DEFAULT_SETTINGS.agent, ...(saved.agent || {}) },
   };
   applyEnv(settings);
-  // 极速模式已下线：剔除旧配置残留的 speedLora/speedSteps（对应模型文件已清理），并强制正片模式
+  // 极速模式已下线：剔除旧配置残留的 speedLora/speedSteps（对应模型文件已清理）。
+  // 注意：quality 不再强制 final——二采/放大已改为独立开关，以保存值与默认值（fast/false）为准。
   delete settings.generation.speedLora;
   delete settings.generation.speedSteps;
-  settings.generation.quality = "final";
   // 统一并发节点清单：老配置(无 computeNodes)从传统字段一次性迁移，避免丢现有主地址/并发节点。
   settings.computeNodes = Array.isArray(saved.computeNodes)
     ? normalizeComputeList(saved.computeNodes)
@@ -219,11 +262,13 @@ export async function saveSettings(patch) {
   const current = await loadSettings();
   const next = {
     app: { ...current.app, ...(patch.app || {}) },
+    access: { ...current.access, ...(patch.access || {}) },
     llm: { ...current.llm, ...(patch.llm || {}) },
     comfyui: { ...current.comfyui, ...(patch.comfyui || {}) },
     imageComfyui: { ...current.imageComfyui, ...(patch.imageComfyui || {}) },
     trellis: { ...current.trellis, ...(patch.trellis || {}) },
     generation: { ...current.generation, ...(patch.generation || {}) },
+    agent: { ...current.agent, ...(patch.agent || {}) },
   };
   if (patch.comfyui && Array.isArray(patch.comfyui.nodes)) {
     next.comfyui.nodes = patch.comfyui.nodes
@@ -277,6 +322,9 @@ export async function saveSettings(patch) {
     if (patch.llm.vision.apiKey === MASKED_KEY) {
       next.llm.vision.apiKey = current.llm?.vision?.apiKey || "";
     }
+  }
+  if (patch.agent && patch.agent.apiKey === MASKED_KEY) {
+    next.agent.apiKey = current.agent?.apiKey || "";
   }
   cached = applyEnv(next);
   await fs.mkdir(DATA_DIR, { recursive: true });
@@ -353,6 +401,7 @@ function mediaUrlFor(filePath) {
 export function publicSettings(settings) {
   return {
     app: { ...settings.app },
+    access: { hasAdminKey: Boolean(settings.access?.adminKey) },
     llm: {
       ...settings.llm,
       apiKey: settings.llm.apiKey ? MASKED_KEY : "",
@@ -367,6 +416,10 @@ export function publicSettings(settings) {
     computeNodes: Array.isArray(settings.computeNodes) ? settings.computeNodes : [],
     generation: {
       ...settings.generation,
+    },
+    agent: {
+      ...settings.agent,
+      apiKey: settings.agent?.apiKey ? MASKED_KEY : "",
     },
   };
 }

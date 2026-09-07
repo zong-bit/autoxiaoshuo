@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ImagePlus, Trash2, UploadCloud, Frame, Tag, Type, X, LayoutGrid, Box, Layers } from "lucide-react";
 import { api } from "../api.js";
+import { mediaUrl } from "../lib/url.js";
 import BlockingEditor from "./BlockingEditor.jsx";
 import Model3DViewerModal from "./Model3DViewerModal.jsx";
 
@@ -86,6 +87,21 @@ export default function ReferencePanel({ images, uploading, onUpload, onUpdate, 
       setSetMsg(`已保存资产集「${name}」`);
     } catch (error) {
       setSetMsg(`保存失败：${error.message}`);
+    }
+    setSetBusy("");
+  };
+
+  const updateSet = async () => {
+    if (!selectedSet) return;
+    if (!window.confirm(`用当前图库更新资产集「${selectedSet}」？该集旧快照将被覆盖。`)) return;
+    setSetBusy("update");
+    setSetMsg("");
+    try {
+      const payload = await api.saveAssetSet(selectedSet);
+      setAssetSets(payload.sets || []);
+      setSetMsg(`已更新资产集「${selectedSet}」`);
+    } catch (error) {
+      setSetMsg(`更新失败：${error.message}`);
     }
     setSetBusy("");
   };
@@ -242,6 +258,14 @@ export default function ReferencePanel({ images, uploading, onUpload, onUpdate, 
               </button>
               <button
                 className="btn compact ghost"
+                disabled={!selectedSet || setBusy === "update"}
+                onClick={updateSet}
+                title="用当前图库＋已生成的 3D 资产覆盖保存到选中的资产集（不用重新输入名字）"
+              >
+                {setBusy === "update" ? "更新中…" : "更新集"}
+              </button>
+              <button
+                className="btn compact ghost"
                 disabled={setBusy}
                 onClick={() => setSavingSet(true)}
                 title="把当前图库＋已生成的 3D 资产存为一套"
@@ -275,7 +299,7 @@ export default function ReferencePanel({ images, uploading, onUpload, onUpdate, 
                 title="点击放大预览"
                 onClick={() => setPreviewImage(image)}
               >
-                <img src={image.url} alt={image.label || "参考图"} />
+                <img src={mediaUrl(image.url)} alt={image.label || "参考图"} />
                 {assets[image.id] && (
                   <span
                     className="ref-thumb-3d"
@@ -388,7 +412,7 @@ export default function ReferencePanel({ images, uploading, onUpload, onUpdate, 
                 <X size={16} />
               </button>
             </div>
-            <img src={previewImage.url} alt={previewImage.label || "参考图"} />
+            <img src={mediaUrl(previewImage.url)} alt={previewImage.label || "参考图"} />
           </div>
         </div>
       )}

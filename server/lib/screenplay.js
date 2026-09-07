@@ -22,10 +22,15 @@ const NON_SPEECH_CONTENT_RE = /^(无|不说话|不发声|沉默|只摇头|摇头
 const SECTION_LABELS = [
   "场景",
   "镜头分解",
+  "镜头",
+  "画面",
   "站位关系",
+  "动作",
   "动作表现",
   "台词",
   "表情",
+  "景别",
+  "机位",
   "声音/环境音",
   "环境音",
   "新人物外貌",
@@ -39,7 +44,8 @@ const VOICE_ONLY_HINT_RE = /(无实体|无视觉|无形象|仅画外音|只有�
 const SCENE_HEADING_RE =
   /^场景\s*[\d一二三四五六七八九十]+\s*[：:]\s*(.+?)\s*(?:[（(]\s*([\d.]+)\s*[-–—~]\s*([\d.]+)\s*秒?\s*[）)])?\s*$/;
 const FRAGMENT_HEADING_RE =
-  /^片段\s*(\d+)\s*[（(]\s*([\d.]+)\s*[-–—~]\s*([\d.]+)\s*秒?\s*[）)]\s*[：:]?\s*(.*)$/;
+  /^片段\s*(\d+)\s*(?:[（(]\s*([\d.]+)\s*[-–—~]\s*([\d.]+)\s*秒?\s*[）)]|[｜|:：])\s*[：:]?\s*(.*)$/;
+const SHOT_HEADING_RE = /^镜头\s*(\d+)\s*[｜|:：,.，]\s*(.*)$/;
 const SHOT_LINE_RE = /^(\d+)[.、．]\s*(.+?)（([\d.]+)\s*[-–—~]\s*([\d.]+)秒）\s*[：:]\s*(.+)$/;
 const GLOBAL_SKIP_HEADINGS = /^(全剧角色简表|全剧总览|角色简表|总览|角色表)/;
 
@@ -181,8 +187,23 @@ function detectPose(text) {
 function looksStructured(text) {
   return (
     /^#{1,3}\s*片段\s*\d+/m.test(text) ||
-    /\*\*(?:镜头分解|站位关系|台词|动作表现)\*\*/.test(text)
+    /\*\*(?:镜头分解|站位关系|台词|动作表现)\*\*/.test(text) ||
+    /^片段\s*\d+\s*[｜|:：]/m.test(text) ||
+    /^镜头\s*\d+\s*[｜|:：,，]/m.test(text) ||
+    (/^画面\s*[：:]/m.test(text) && /^台词\s*[：:]/m.test(text))
   );
+}
+
+// 小说模式下输入的剧本特征检测：命中就自动按「剧本直入」解析，不再丢给 LLM 重切
+export function detectScreenplay(text) {
+  const value = String(text || "");
+  if (!value.trim()) return false;
+  if (looksStructured(value)) return true;
+  // 朴素剧本：场景标题 + 至少 3 行「角色名：台词」对白，且整体对白行占比较高
+  const lines = value.split(/\r?\n/).map((line) => String(line).trim()).filter(Boolean);
+  const sceneHits = lines.filter((line) => matchSceneHeader(line)).length;
+  const dialogueHits = lines.filter((line) => parseDialogueLine(line)).length;
+  return sceneHits >= 1 && dialogueHits >= 3 && dialogueHits >= lines.length * 0.25;
 }
 
 function newScreenplayCharacter(name, { gender = "", age = "", appearance = "", source = "table" } = {}) {
@@ -232,12 +253,18 @@ function parseCastTable(lines) {
   let inTable = false;
   for (const line of lines) {
     const text = stripMarkdown(line);
-    if (!text.startsWith("|")) {
+    const isPipe = text.startsWith("|");
+    const isWhitespaceTable = !isPipe && (text.includes("\t") || /^\S+\s{2,}\S+/.test(text));
+    if (!isPipe && !isWhitespaceTable) {
       if (inTable && cast.length) break;
       continue;
     }
     inTable = true;
-    const cells = text.split("|").map((cell) => cell.trim()).filter((cell) => cell !== "");
+    const cells = isPipe
+      ? text.split("|").map((cell) => cell.trim()).filter((cell) => cell !== "")
+      : text.includes("\t")
+        ? text.split(/\t+/).map((cell) => cell.trim()).filter((cell) => cell !== "")
+        : text.split(/\s{2,}/).map((cell) => cell.trim()).filter((cell) => cell !== "");
     if (!cells.length) continue;
     if (/^[-\s:—]+$/.test(cells.join(""))) continue;
     if (cells[0] === "角色" || /^角?色?$/.test(cells[0])) continue;
@@ -314,9 +341,10 @@ function parseStructuredScreenplay(text, { duration }) {
         const scene = ensureScene();
         currentFragment = {
           title: String(fragmentMatch[4] || "").trim(),
-          startSec: Number(fragmentMatch[2]),
-          endSec: Number(fragmentMatch[3]),
+          startSec: fragmentMatch[2] ? Number(fragmentMatch[2]) : null,
+          endSec: fragmentMatch[3] ? Number(fragmentMatch[3]) : null,
           sections: {},
+          shots: [],
         };
         scene.fragments.push(currentFragment);
         section = null;
@@ -325,15 +353,96 @@ function parseStructuredScreenplay(text, { duration }) {
       }
       continue;
     }
+    const bare = stripMarkdown(rawLine);
+    if (!bare || /^[-—─]{3,}$/.test(bare)) continue;
+
+    // 朴素「场景N：名称」行（同时退出角色简表全局模式）
+    const sceneMatch = bare.match(SCENE_HEADING_RE);
+    if (sceneMatch) {
+      currentScene = {
+        name: String(sceneMatch[1] || "").trim() || `场景 ${scenes.length + 1}`,
+        startSec: sceneMatch[2] ? Number(sceneMatch[2]) : null,
+        endSec: sceneMatch[3] ? Number(sceneMatch[3]) : null,
+        style: "",
+        fragments: [],
+        extras: [],
+      };
+      scenes.push(currentScene);
+      currentFragment = null;
+      section = null;
+      globalMode = null;
+      continue;
+    }
+
+    // 朴素「片段N｜标题」行（竖线/冒号分隔，时间轴可写可不写）
+    const fragmentMatch = bare.match(FRAGMENT_HEADING_RE);
+    if (fragmentMatch) {
+      const scene = ensureScene();
+      currentFragment = {
+        title: String(fragmentMatch[4] || "").trim(),
+        startSec: fragmentMatch[2] ? Number(fragmentMatch[2]) : null,
+        endSec: fragmentMatch[3] ? Number(fragmentMatch[3]) : null,
+        sections: {},
+        shots: [],
+      };
+      scene.fragments.push(currentFragment);
+      section = null;
+      globalMode = null;
+      continue;
+    }
+
+    // 朴素「镜头N｜标题」行 → 当前片段下的镜头单元（镜头内的画面/表情/台词随后归入）
+    const shotMatch = bare.match(SHOT_HEADING_RE);
+    if (shotMatch) {
+      const fragment = ensureFragment();
+      fragment.shots = fragment.shots || [];
+      fragment.shots.push({
+        no: Number(shotMatch[1]),
+        title: String(shotMatch[2] || "").trim(),
+        line: bare,
+        items: [],
+      });
+      section = "镜头分解";
+      continue;
+    }
+
+    // 朴素「全剧角色简表」行（无 markdown 标题，表格按空白分隔）
+    if (GLOBAL_SKIP_HEADINGS.test(bare)) {
+      globalMode = bare;
+      currentScene = null;
+      currentFragment = null;
+      section = null;
+      continue;
+    }
     if (globalMode === "全剧角色简表" || /角色简表|角色表/.test(globalMode || "")) {
-      const castRows = parseCastTable([rawLine]);
+      const castRows = parseCastTable([bare]);
       for (const character of castRows) castMap.set(character.name, character);
       continue;
     }
     if (globalMode) continue;
 
-    const bare = stripMarkdown(rawLine);
-    if (!bare || /^[-—─]{3,}$/.test(bare)) continue;
+    // 朴素小节「画面：」「表情：」「台词：」「站位关系：」等（无粗体标记）
+    const plainSection = bare.match(/^([^：:]{1,8})[：:]\s*(.*)$/);
+    if (plainSection) {
+      const label = String(plainSection[1] || "").trim();
+      const rest = String(plainSection[2] || "").trim();
+      if (/^(场景风格|场景延续|场景说明)$/.test(label)) {
+        const scene = ensureScene();
+        scene.style = scene.style ? `${scene.style} ${rest}` : rest;
+        section = null;
+        continue;
+      }
+      if (SECTION_LABELS.includes(label)) {
+        const fragment = ensureFragment();
+        section = label;
+        if (rest && !/^无[。.!！？?]*$/.test(rest)) {
+          fragment.sections[label] = [...(fragment.sections[label] || []), rest];
+        }
+        const curShot = fragment.shots && fragment.shots[fragment.shots.length - 1];
+        if (curShot) curShot.items.push({ label, text: rest, line: rawLine.trim() });
+        continue;
+      }
+    }
 
     const boldSection = bare.match(/^\*\*([^*]+)\*\*\s*[：:]?\s*(.*)$/);
     if (boldSection) {
@@ -348,7 +457,7 @@ function parseStructuredScreenplay(text, { duration }) {
       if (SECTION_LABELS.includes(label)) {
         const fragment = ensureFragment();
         section = label;
-        if (rest && rest !== "无") fragment.sections[label] = [...(fragment.sections[label] || []), rest];
+        if (rest && !/^无[。.!！？?]*$/.test(rest)) fragment.sections[label] = [...(fragment.sections[label] || []), rest];
         continue;
       }
       continue;
@@ -411,26 +520,42 @@ function parseStructuredScreenplay(text, { duration }) {
       for (const name of speakers) castNames.add(name);
       const characters = [...new Set([...characterPositions.map((item) => item.name), ...speakers])];
 
-      const shotLines = (fragment.sections["镜头分解"] || []).map((line) => {
-        const match = line.match(SHOT_LINE_RE);
-        if (match) {
+      const shotLines = [
+        ...(fragment.shots || []).map((shot) => {
+          const usableItems = shot.items.filter(
+            (item) => String(item.text || "").trim() && !/^无[。.!！？?]*$/.test(String(item.text || "").trim()),
+          );
+          const itemText = usableItems.map((item) => `${item.label}：${item.text}`).join("\n");
+          const desc = usableItems.map((item) => item.text).join("；");
           return {
-            name: String(match[2] || "").trim(),
-            startSec: Number(match[3]),
-            endSec: Number(match[4]),
-            desc: String(match[5] || "").trim(),
-            line,
+            name: shot.title ? `镜头${shot.no}｜${shot.title}` : `镜头${shot.no}`,
+            startSec: null,
+            endSec: null,
+            desc: desc || shot.title,
+            line: itemText ? `${shot.line}\n${itemText}` : shot.line,
           };
-        }
-        return { name: "", startSec: null, endSec: null, desc: line, line };
-      });
+        }),
+        ...(fragment.sections["镜头分解"] || []).map((line) => {
+          const match = line.match(SHOT_LINE_RE);
+          if (match) {
+            return {
+              name: String(match[2] || "").trim(),
+              startSec: Number(match[3]),
+              endSec: Number(match[4]),
+              desc: String(match[5] || "").trim(),
+              line,
+            };
+          }
+          return { name: "", startSec: null, endSec: null, desc: line, line };
+        }),
+      ];
 
       const sceneSettingLine = String(fragment.sections["场景"]?.[0] || "").trim();
       const isNewSubScene = /新场景/.test(sceneSettingLine);
-      const segmentStart = fragment.startSec ?? (scene.startSec ?? 0) + index * (Number(duration) || 10);
-      const segmentDuration = fragment.endSec != null && fragment.startSec != null
-        ? Math.max(4, Math.round(fragment.endSec - fragment.startSec))
-        : Number(duration) || 10;
+      // 片段标题里硬编码的时间轴（如「片段1（0-10秒）」）只当作用户预设，实际时长一律以设置里的 defaultDuration 为准，
+      // 否则用户把默认时长改成 15 秒后，旧剧本里残留的 0-10 秒会把分段打回 10 秒。
+      const segmentDuration = Math.max(4, Number(duration) || 10);
+      const segmentStart = (scene.startSec ?? 0) + index * segmentDuration;
 
       const storyTextParts = [];
       if (index === 0) {

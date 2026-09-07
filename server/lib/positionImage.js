@@ -5,6 +5,7 @@ import { runImageWorkflow } from "./imageWorkflows.js";
 import { layoutToText, markerColorName, doorBounds, classifyDoorPosition, insideDoorZone, nearestDoor } from "./blocking.js";
 import { fitSceneCamera, floorToWorld } from "../../shared/cameraFit.js";
 import { projectorFor } from "../../shared/layoutProjection.js";
+import { CHARACTER_ACTION_TEXT } from "../../shared/characterActions.js";
 
 // 视觉路径：把场景底图直接交给视觉 LLM——门窗桌台在图里哪个方位就读哪个方位，
 // 人物标记锚定图中实物位置，从根上消除"文本想象的空间"与"图里实际空间"对不上的问题。
@@ -19,13 +20,14 @@ const VISION_LAYOUT_SYSTEM = `你是电影定场画面的空间编排师。第 1
 7. checks 是给视觉校验员用的可核对清单：3-6 条，每条一个可判定的具体事实（人数、某人位置、某人朝向、躺姿人物的头向与仰/俯、某参照物方位），不写抽象要求。人数类检查必须写"活体出场人物为N人"，并注明"场景固有的义体/人体模型/假人/尸体等静物道具不算人物"——黑市义体铺这类场景的病床上常有义体躯体，它们是商品陈设，不是人。门内人物必须给出判定句式"X在内间深处（透过门洞的较小身影），不在门口挡门洞"；墙边/家具旁工作的人物必须写"X在X墙边/X家具旁，不在门口/过道"。校验员靠这些句子区分"内间深处/门口/门侧"三个层级。
 8. roleBindings：把每个就位人物对应到一张可用角色参考图的标签。人物名可能是"女一/男一"这类泛称，参考图标签是具体人名——根据原文和标签语义判断对应关系（如 女一＝宗馨薇）。标签必须从可用列表原样复制，禁止编造列表外的标签；该人物确实没有对应参考图时填空字符串。
 9. layout 是结构化标注：characters 每人 {name, x, y, h, rotation, pose, headDirection, lyingFace, refLabel, insideDoor}；anchors 每个 {name, x, y, w, hTop, type, size, rotation}。h 是离地高度（米，站在地面=0；躺在台/床/沙发等家具上＝该家具的台面高度，如拆解台上仰卧 h=0.85、床上 h=0.5）。pose 取 standing/lying/sitting。insideDoor：该人物在门内/内间/门后时 true，否则不填。anchors 的 type 从 table（桌/台/操作台）/bed（床/卧榻）/chair（椅/凳）/sofa（沙发）/cabinet（柜/架/橱）/door（门/入口/卷帘门）/wall（墙/隔断）/window（窗）/stairs（楼梯/台阶）/object（其他道具）中选最接近的；门类锚点必填 w（门洞开口画面宽度百分比）与 hTop（门洞上沿 y 百分比），x/y＝门槛线（洞口下缘中心）；size 为 [宽,深,高] 米（按真实尺寸估，如拆解台 [1.8,1.0,0.85]、单人床 [2.0,1.0,0.5]、双开门 [1.6,0.2,2.05]、墙段 [3.0,0.2,2.4]）；anchor 的 rotation 从图中实物的实际朝向读：横在画面左右方向的墙/门/桌＝0 或 180，沿画面纵深方向延伸的侧墙/隔断＝90。俯视平面坐标（floorX/floorY）由系统从画面位置自动反解，你不需要输出。
+10. action：给每个站姿/坐姿人物从动作目录里选一个最贴合开场状态的 name（只填目录里的 name，禁止编造）。动作目录：${CHARACTER_ACTION_TEXT}。躺姿人物不填 action。坐姿人物必须选 Sitting_* 系列，站姿人物选站立/行走/战斗/持械等——动作必须与 pose 一致，也要贴合剧情状态（如"正在磨刀"→Sword_Idle 或 Idle_Loop，"持枪警戒"→Pistol_Idle_Loop，"蹲下检查"→Crouch_Idle_Loop）。
 只输出 JSON：
 {
   "layoutBrief": "场景参照物+人物就位的完整布局描述（200字以内，中文）",
   "checks": ["可核对要点1", "可核对要点2"],
   "roleBindings": {"人物名": "参考图标签"},
   "layout": {
-    "characters": [{"name": "人物名", "x": 46, "y": 62, "h": 0.85, "rotation": 0, "pose": "lying", "headDirection": 270, "lyingFace": "up", "refLabel": "参考图标签", "insideDoor": false}],
+    "characters": [{"name": "人物名", "x": 46, "y": 62, "h": 0.85, "rotation": 0, "pose": "lying", "headDirection": 270, "lyingFace": "up", "refLabel": "参考图标签", "insideDoor": false}, {"name": "另一人物", "x": 40, "y": 55, "h": 0, "rotation": 180, "pose": "standing", "action": "Pistol_Idle_Loop", "refLabel": "参考图标签"}],
     "anchors": [{"name": "卷帘门", "x": 65, "y": 38, "w": 22, "hTop": 18, "type": "door", "size": [1.6, 0.2, 2.05], "rotation": 0}, {"name": "拆解台", "x": 46, "y": 70, "type": "table", "size": [1.8, 1.0, 0.85], "rotation": 0}]
   }
 }`;
@@ -39,13 +41,14 @@ const TEXT_LAYOUT_SYSTEM = `你是电影定场画面的空间编排师。任务�
 5. checks 是给视觉校验员用的可核对清单：3-6 条，每条一个可判定的具体事实（人数、某人位置、某人朝向、躺姿人物的头向与仰/俯、某参照物方位），不写抽象要求。人数类检查必须写"活体出场人物为N人"，并注明"场景固有的义体/人体模型/假人/尸体等静物道具不算人物"——黑市义体铺这类场景的病床上常有义体躯体，它们是商品陈设，不是人。门内人物必须给出判定句式"X在内间深处（透过门洞的较小身影），不在门口挡门洞"；墙边/家具旁工作的人物必须写"X在X墙边/X家具旁，不在门口/过道"。校验员靠这些句子区分"内间深处/门口/门侧"三个层级。
 6. roleBindings：把每个就位人物对应到一张可用角色参考图的标签。人物名可能是"女一/男一"这类泛称，参考图标签是具体人名——根据原文和标签语义判断对应关系（如 女一＝宗馨薇）。标签必须从可用列表原样复制，禁止编造列表外的标签；该人物确实没有对应参考图时填空字符串。
 7. layout 是结构化标注，每个人物/参照物有两套坐标，用途不同：x/y 是画面坐标（观众看画面的视角，x 从左到右、y 从上到下，程序按它在场景底图上画站位标记给合成模型）；floorX/floorY 是俯视平面图坐标（从正上方俯看房间的真实占地位置：x 从左到右与画面同向，y 从画面近处(0)到深处(100)，不受拍摄角度与透视影响，供 3D 白膜与运镜预演使用）。h 是离地高度（米，站在地面=0；躺在台/床/沙发等家具上＝该家具的台面高度，如拆解台上仰卧 h=0.85、床上 h=0.5）。朝向角度两套数值约定相同——0=朝画面深处（俯视图上方），90=朝画面右侧，180=朝画面近处（观众侧），270=朝画面左侧：站姿/坐姿 rotation=画面中的面朝方向、floorRotation=俯视真实面朝方向；躺姿 headDirection=画面中头指向、floorHeadDirection=俯视真实头指向，lyingFace 取 up（仰卧）/down（俯卧）/left（右侧躺时镜头看到侧脸朝画面左）…按画面视角描述。pose 取 standing/lying/sitting，depth 取 foreground（画面近处）/midground（中景）/background（画面深处）。anchors 数组列出场景内所有可辨识大件（最多 8 个，与第 3 条清单一致）——type 从 table（桌/台/操作台）/bed（床/卧榻）/chair（椅/凳）/sofa（沙发）/cabinet（柜/架/橱）/door（门/入口/卷帘门）/wall（墙/隔断）/window（窗）/stairs（楼梯/台阶）/object（其他道具）中选最接近的；size 为 [宽,深,高] 米（按真实尺寸估，如拆解台 [1.8,1.0,0.85]、单人床 [2.0,1.0,0.5]、双开门 [1.6,0.2,2.05]、墙段 [3.0,0.2,2.4]）；rotation 为俯视朝向（0=正面朝画面深处，90=正面朝画面右侧）；x/y=画面坐标，floorX/floorY=俯视坐标。两套坐标必须互相一致：floorX 与 x 左右方向一致；floorY 与 depth 深浅一致（background→floorY 大、foreground→floorY 小）；躺在家具上的人物的 floor 坐标必须落在该家具的 floor 占位内，且 h=该家具高度。两套坐标的权威关系：floorX/floorY 是唯一事实源，系统按名义斜视角相机（与场景底图同机位）把俯视坐标透视投影成画面坐标——近处（floorY 小）落画面下方且被拉伸，深处（floorY 大）落画面上方且被压缩，深处横向向中心收敛，与斜视角照片的透视一致——你输出的 x/y 只是粗参考，系统不采用；请把心思放在俯视平面图的空间关系上（谁在房间哪个位置、家具占哪里），画面构图由系统保证一致。
+8. action：给每个站姿/坐姿人物从动作目录里选一个最贴合开场状态的 name（只填目录里的 name，禁止编造）。动作目录：${CHARACTER_ACTION_TEXT}。躺姿人物不填 action。坐姿人物必须选 Sitting_* 系列，站姿人物选站立/行走/战斗/持械等——动作必须与 pose 一致，也要贴合剧情状态（如"正在磨刀"→Sword_Idle 或 Idle_Loop，"持枪警戒"→Pistol_Idle_Loop，"蹲下检查"→Crouch_Idle_Loop）。
 只输出 JSON：
 {
   "layoutBrief": "场景参照物+人物就位的完整布局描述（200字以内，中文）",
   "checks": ["可核对要点1", "可核对要点2"],
   "roleBindings": {"人物名": "参考图标签"},
   "layout": {
-    "characters": [{"name": "人物名", "x": 46, "y": 62, "floorX": 44, "floorY": 60, "h": 0.85, "rotation": 0, "floorRotation": 350, "pose": "lying", "headDirection": 270, "floorHeadDirection": 260, "lyingFace": "up", "depth": "midground", "refLabel": "参考图标签", "insideDoor": false}],
+    "characters": [{"name": "人物名", "x": 46, "y": 62, "floorX": 44, "floorY": 60, "h": 0.85, "rotation": 0, "floorRotation": 350, "pose": "lying", "headDirection": 270, "floorHeadDirection": 260, "lyingFace": "up", "depth": "midground", "refLabel": "参考图标签", "insideDoor": false}, {"name": "另一人物", "x": 40, "y": 55, "floorX": 38, "floorY": 52, "h": 0, "rotation": 180, "floorRotation": 180, "pose": "standing", "action": "Pistol_Idle_Loop", "depth": "midground", "refLabel": "参考图标签"}],
     "anchors": [{"name": "卷帘门", "x": 65, "y": 38, "floorX": 64, "floorY": 70, "w": 22, "hTop": 18, "type": "door", "size": [1.6, 0.2, 2.05], "rotation": 0}, {"name": "拆解台", "x": 46, "y": 70, "floorX": 45, "floorY": 65, "type": "table", "size": [1.8, 1.0, 0.85], "rotation": 5}]
   }
 }`;
@@ -472,8 +475,8 @@ export function buildPositionFramePrompt({ sceneImage, placedRefs, layoutBrief, 
     `纵深规则：布局写"门内/内间/门后"的人物＝透过门洞看到的深处较小身影（与门前人物有明显远近差、不站门口、不挡门洞）；布局写"墙边/家具旁"的人物＝紧贴该墙或该家具（双脚落地站在旁边的地面上），不放门口、过道或房间正中。`,
     layoutStructText ? `结构化站位（坐标与朝向按此执行）：${layoutStructText}。` : "",
     `坐标定义（硬约束）：x＝画面横向位置（最左 0%、最右 100%），y＝画面纵向位置（最上 0%＝画面深处、最下 100%＝画面近处）；站位坐标指人物脚部落地位置（躺姿指身体中心）。每个出场人物的脚部必须落在指定坐标 ±8 个百分点内——坐标写 70% 就把脚放在画面横向 70% 附近，不要凭感觉重新构图。`,
-    `镜头要求：固定机位或极缓慢推近，中景到全景，所有人物的相对位置和朝向清晰可辨，至少一个环境参照物可辨识；人物不看向镜头。`,
-    `表演要求：这是开画定场状态——人物安静自然地保持各自姿势（站/坐/躺），不说话、无对白口型、无大幅动作，呼吸和微小动静即可；全程画面稳定，不要运镜切换。`,
+    `镜头要求：中景到全景，所有人物的相对位置和朝向清晰可辨，至少一个环境参照物可辨识；人物不看向镜头。`,
+    `时间静止世界（硬约束）：这是一个时间静止的世界——所有人和物都不会移动，无呼吸、无风吹草动、无任何动态，人物如静止塑像保持各自姿势（站/坐/躺），不说话、无对白口型、无动作。全程只切换机位：视频每秒一个机位，3 秒共 3 个机位，从不同观察角度呈现同一静止空间与人物站位，机位切换之外画面完全静止。`,
     `画面干净：无字幕、无水印、无任何绘制标记或文字标注。`,
   ]
     .filter(Boolean)

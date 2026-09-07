@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import { X, Loader2, Move, RotateCw, Box, LayoutGrid } from "lucide-react";
 import { api } from "../api.js";
+import { mediaUrl } from "../lib/url.js";
 import Block3DEditor from "./Block3DEditor.jsx";
 import { floorToScreen, screenToFloor, migrateLayoutProjection } from "../../shared/layoutProjection.js";
 
@@ -296,7 +297,7 @@ export default function BlockingEditor({ image, images, onClose, onRefresh }) {
           ) : (
           <div className="blocking-canvas" style={{ aspectRatio: `${w} / ${h}` }}>
             <img
-              src={sceneImage.url}
+              src={mediaUrl(sceneImage.url)}
               alt={sceneImage.label || "场景底图"}
               onLoad={(event) => {
                 const natural = event.currentTarget;

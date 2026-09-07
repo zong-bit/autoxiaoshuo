@@ -19,6 +19,11 @@ export default function Model3DViewerModal({ title, glbUrl, kind, meta, onClose,
   const [deleting, setDeleting] = useState(false);
   const [stats, setStats] = useState("");
   const [reloadKey, setReloadKey] = useState(0);
+  const [animNames, setAnimNames] = useState([]);
+  const [animIndex, setAnimIndex] = useState(0);
+  const [playing, setPlaying] = useState(true);
+  const mixerRef = useRef(null);
+  const actionsRef = useRef([]);
 
   useEffect(() => {
     const mount = mountRef.current;
@@ -26,6 +31,11 @@ export default function Model3DViewerModal({ title, glbUrl, kind, meta, onClose,
     setLoading(true);
     setError("");
     setStats("");
+    setAnimNames([]);
+    setAnimIndex(0);
+    setPlaying(true);
+    mixerRef.current = null;
+    actionsRef.current = [];
     let renderer;
     try {
       renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -63,8 +73,10 @@ export default function Model3DViewerModal({ title, glbUrl, kind, meta, onClose,
     };
     renderer.domElement.addEventListener("webglcontextlost", onContextLost);
     let raf = 0;
+    const clock = new THREE.Clock();
     const loop = () => {
       raf = requestAnimationFrame(loop);
+      if (mixerRef.current) mixerRef.current.update(clock.getDelta());
       controls.update();
       renderer.render(scene, camera);
     };
@@ -77,24 +89,47 @@ export default function Model3DViewerModal({ title, glbUrl, kind, meta, onClose,
         scene.add(gltf.scene);
         let meshCount = 0;
         let triCount = 0;
+        let pointCount = 0;
         gltf.scene.traverse((child) => {
           if (child.isMesh) {
             meshCount += 1;
             const g = child.geometry;
             if (g?.index) triCount += g.index.count / 3;
             else if (g?.attributes?.position) triCount += g.attributes.position.count / 3;
+          } else if (child.isPoints) {
+            pointCount += child.geometry?.attributes?.position?.count || 0;
           }
         });
-        if (!meshCount) {
-          setError("模型加载成功但不包含可渲染网格（空 GLB）");
+        if (!meshCount && !pointCount) {
+          setError("模型加载成功但不包含可渲染网格或点云（空 GLB）");
           setLoading(false);
           return;
         }
-        setStats(`${meshCount} 网格 · ${Math.round(triCount)} 三角面`);
+        // 动作绑定产物：初始化 AnimationMixer，播放全部动作（默认第一个）。
+        if (kind === "rig" && gltf.animations?.length) {
+          const mixer = new THREE.AnimationMixer(gltf.scene);
+          mixerRef.current = mixer;
+          actionsRef.current = gltf.animations.map((clip) => mixer.clipAction(clip));
+          setAnimNames(gltf.animations.map((clip) => clip.name));
+          actionsRef.current[0]?.play();
+        }
+        setStats(
+          pointCount && !meshCount
+            ? `${pointCount.toLocaleString()} 点`
+            : `${meshCount} 网格 · ${Math.round(triCount)} 三角面${kind === "rig" && gltf.animations?.length ? ` · ${gltf.animations.length} 动作` : ""}`,
+        );
         const box = new THREE.Box3().setFromObject(gltf.scene);
         const size = box.getSize(new THREE.Vector3());
         const center = box.getCenter(new THREE.Vector3());
         const maxDim = Math.max(size.x, size.y, size.z) || 1;
+        // 点云白膜：开启距离衰减并把点径调到场景尺寸的 ~0.8%，否则 1px 点太稀疏看不清
+        gltf.scene.traverse((child) => {
+          if (child.isPoints) {
+            const m = child.material;
+            m.sizeAttenuation = true;
+            m.size = maxDim * 0.008;
+          }
+        });
         const dist = ((maxDim / 2) / Math.tan((camera.fov * Math.PI) / 360)) * 1.45;
         camera.position.set(
           center.x + dist * 0.55,
@@ -118,11 +153,31 @@ export default function Model3DViewerModal({ title, glbUrl, kind, meta, onClose,
       controls.dispose();
       renderer.domElement.removeEventListener("webglcontextlost", onContextLost);
       renderer.dispose();
+      if (mixerRef.current) {
+        actionsRef.current.forEach((a) => a?.stop());
+        mixerRef.current.stopAllAction();
+        mixerRef.current = null;
+        actionsRef.current = [];
+      }
       // 归还 WebGL 上下文：浏览器全局上限约 16 个，不释放的话反复开关会把额度耗尽，之后新开的全部黑屏。
       renderer.forceContextLoss();
       if (renderer.domElement.parentNode === mount) mount.removeChild(renderer.domElement);
     };
   }, [glbUrl, kind, reloadKey]);
+
+  // 动作切换：只播选中动作，其余停掉；暂停/恢复用 playing 控制。
+  useEffect(() => {
+    const actions = actionsRef.current;
+    if (!actions.length) return;
+    actions.forEach((a, i) => {
+      if (i === animIndex) {
+        if (playing) a.play();
+        else a.pause();
+      } else {
+        a.stop();
+      }
+    });
+  }, [animIndex, playing]);
 
   const handleDelete = async () => {
     if (!window.confirm("确定删除这个 3D 资产缓存？重跑任务时会重新生成（首次约 8 分钟）。")) return;
@@ -170,11 +225,29 @@ export default function Model3DViewerModal({ title, glbUrl, kind, meta, onClose,
             </div>
           ) : null}
         </div>
+        {kind === "rig" && animNames.length > 0 && (
+          <div className="model-viewer-anim">
+            <select
+              value={animIndex}
+              onChange={(e) => setAnimIndex(Number(e.target.value))}
+              title="切换动作（保留骨骼，随时可换）"
+            >
+              {animNames.map((name, i) => (
+                <option key={`${name}-${i}`} value={i}>
+                  {name}
+                </option>
+              ))}
+            </select>
+            <button className="btn compact" onClick={() => setPlaying((p) => !p)}>
+              {playing ? "暂停" : "播放"}
+            </button>
+          </div>
+        )}
         <div className="model-viewer-foot">
           <span className="model-viewer-meta">
             {error
               ? "模型未显示"
-              : `${kind === "character" ? "人物白膜（TRELLIS 多视图重建）" : "场景白膜（TRELLIS 单图重建）"} · ${metaStats}${stats ? ` · ${stats}` : ""} · 拖动旋转 / 滚轮缩放`}
+              : `${kind === "character" ? "人物白膜（TRELLIS 多视图重建）" : kind === "rig" ? "角色动作绑定（带骨骼可换姿势）" : "场景白膜（TRELLIS 单图重建）"} · ${metaStats}${stats ? ` · ${stats}` : ""} · 拖动旋转 / 滚轮缩放`}
           </span>
           <span className="model-viewer-actions">
             {error ? (

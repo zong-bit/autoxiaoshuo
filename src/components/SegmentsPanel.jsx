@@ -21,8 +21,10 @@ import {
   PenLine,
   Trash2,
   Clapperboard,
+  StopCircle,
 } from "lucide-react";
 import { assetAvailable } from "../lib/assets.js";
+import { mediaUrl } from "../lib/url.js";
 import CameraPreviewModal from "./CameraPreviewModal.jsx";
 
 const MODE_CLASS = {
@@ -195,6 +197,56 @@ function DialogueEditor({ segment, onSave, onCancel, onReset }) {
   );
 }
 
+function SegmentTextEditor({ segment, onSave, onCancel }) {
+  const [draft, setDraft] = useState(() => ({
+    storyText: String(segment?.storyText || ""),
+    expandedText: String(segment?.expandedText || ""),
+  }));
+
+  return (
+    <div className="segment-text-editor">
+      <label className="field-label">分段原文（storyText）</label>
+      <textarea
+        className="text-area compact"
+        rows={4}
+        value={draft.storyText}
+        placeholder="本段剧本原文，重新生成提示词时作为「片段原文」输入"
+        onChange={(event) => setDraft((prev) => ({ ...prev, storyText: event.target.value }))}
+      />
+      <label className="field-label">扩写正文（expandedText）</label>
+      <textarea
+        className="text-area compact"
+        rows={5}
+        value={draft.expandedText}
+        placeholder="时长检测/导演细化产出的扩写正文，LLM 生成提示词时优先作为拍摄依据；没有可留空"
+        onChange={(event) =>
+          setDraft((prev) => ({ ...prev, expandedText: event.target.value }))
+        }
+      />
+      <div className="dialogue-editor-actions">
+        <button
+          className="primary-button compact-action"
+          onClick={() => {
+            onSave({
+              storyText: draft.storyText,
+              expandedText: draft.expandedText,
+            });
+            onCancel();
+          }}
+        >
+          保存原文
+        </button>
+        <button className="secondary-button compact-action" onClick={onCancel}>
+          取消
+        </button>
+      </div>
+      <p className="section-note">
+        修改后点「保存原文」写入分段数据并持久化；再点「重新生成提示词」按新原文抽卡。保存原文不会自动重跑时长检测/导演细化，需要时请用面板顶部的「时长检测全部」「重新导演细化」。
+      </p>
+    </div>
+  );
+}
+
 function StoryboardBar({ listRef }) {
   const trackRef = useRef(null);
   const dragging = useRef(false);
@@ -282,10 +334,12 @@ export default function SegmentsPanel({
   currentSegmentIndex,
   onExpandAll,
   expanding,
+  onStopExpanding,
   onReenrich,
   reenriching,
   onLogicCheck,
   logicChecking,
+  onStopLogicCheck,
   onRepairFailed,
   onRepairSegment,
   onClearStatuses,
@@ -301,6 +355,10 @@ export default function SegmentsPanel({
   onSplitSegment,
   imageJobType,
   onUpdateDialogue,
+  onUpdateSegmentText,
+  onRegeneratePrompt,
+  segmentPrompts = {},
+  regeneratingIndex = null,
   onReattribute,
   reattributing,
   onOpenPreview,
@@ -310,6 +368,7 @@ export default function SegmentsPanel({
   const [cameraEditorIndex, setCameraEditorIndex] = useState(null);
   const [cameraDraft, setCameraDraft] = useState({});
   const [expandedDialogue, setExpandedDialogue] = useState({});
+  const [textEditorIndex, setTextEditorIndex] = useState(null);
   const [dialogueEditorKey, setDialogueEditorKey] = useState(null);
   const [previewIndex, setPreviewIndex] = useState(null);
   const listRef = useRef(null);
@@ -497,8 +556,22 @@ export default function SegmentsPanel({
 
       <div className="panel-body">
         {(expanding || reenriching || logicChecking || selfChecking) && (
-          <div className="indeterminate-progress">
-            <div />
+          <div className="busy-row">
+            <div className="indeterminate-progress">
+              <div />
+            </div>
+            {expanding && (
+              <button className="danger-button stop-mini" onClick={onStopExpanding}>
+                <StopCircle size={13} />
+                停止检测
+              </button>
+            )}
+            {logicChecking && (
+              <button className="danger-button stop-mini" onClick={onStopLogicCheck}>
+                <StopCircle size={13} />
+                停止检测
+              </button>
+            )}
           </div>
         )}
         {segments.length === 0 ? (
@@ -604,7 +677,7 @@ export default function SegmentsPanel({
 
                   <div className={`storyboard-video ${videoResult ? "has-video" : ""} ${isPending ? "is-pending" : ""}`}>
                     {videoResult ? (
-                      <video src={videoResult.videoUrl} controls preload="metadata" />
+                      <video src={mediaUrl(videoResult.videoUrl)} controls preload="metadata" />
                     ) : (
                       <div className="storyboard-placeholder">
                         <Film size={20} />
@@ -657,6 +730,15 @@ export default function SegmentsPanel({
                         onClick={() => onRunSingle(index)}
                       >
                         单独跑此段
+                      </button>
+                      <button
+                        className="secondary-button compact-action"
+                        disabled={generating || regeneratingIndex !== null}
+                        title="用当前分段原文/扩写文本重新让 LLM 生成提示词（抽卡），结果展示在本段底部；修改原文后先点「保存原文」再抽卡"
+                        onClick={() => onRegeneratePrompt(index)}
+                      >
+                        <WandSparkles size={13} />
+                        {regeneratingIndex === index ? "生成中…" : "重新生成提示词"}
                       </button>
                       <button
                         className="secondary-button compact-action"
@@ -1068,9 +1150,6 @@ export default function SegmentsPanel({
                         ) : (
                           <div className="empty-state small">点击“时长检测全部”，超时片段会自动拆分。</div>
                         )}
-                        {segment.expandedText && (
-                          <pre className="expanded-text">{segment.expandedText}</pre>
-                        )}
                         {segment.directorNotes && (
                           <div className="director-notes">
                             <span>导演说明</span>
@@ -1170,6 +1249,74 @@ export default function SegmentsPanel({
                           <div className="empty-state small">本段暂无生图提示词</div>
                         )}
                       </div>
+
+                      <div className="section-card wide">
+                        <div className="section-card-title">
+                          <PenLine size={14} />
+                          <span>片段原文</span>
+                          {textEditorIndex !== index && (
+                            <button
+                              className="text-button"
+                              title="编辑本段分段原文与扩写正文，保存后持久化"
+                              onClick={() => setTextEditorIndex(index)}
+                            >
+                              <PenLine size={13} />
+                              编辑原文
+                            </button>
+                          )}
+                        </div>
+                        {textEditorIndex === index ? (
+                          <SegmentTextEditor
+                            key={segment.id || index}
+                            segment={segment}
+                            onSave={(patch) => onUpdateSegmentText(index, patch)}
+                            onCancel={() => setTextEditorIndex(null)}
+                          />
+                        ) : segment.storyText ? (
+                          <pre className="expanded-text">{segment.storyText}</pre>
+                        ) : (
+                          <div className="empty-state small">本段无分段原文</div>
+                        )}
+                        {textEditorIndex !== index &&
+                          segment.expandedText &&
+                          segment.expandedText !== segment.storyText && (
+                            <>
+                              <span className="section-label">扩写正文</span>
+                              <pre className="expanded-text">{segment.expandedText}</pre>
+                            </>
+                          )}
+                      </div>
+
+                      {segmentPrompts[index] && (
+                        <div className="section-card wide">
+                          <div className="section-card-title">
+                            <WandSparkles size={14} />
+                            <span>提示词抽卡结果</span>
+                            <span className="section-count">
+                              {segmentPrompts[index].mode || ""}
+                              {segmentPrompts[index].time
+                                ? ` · ${segmentPrompts[index].time}`
+                                : ""}
+                            </span>
+                            <button
+                              className="text-button"
+                              onClick={() =>
+                                copyPrompt(segmentPrompts[index].prompt, `seg-${index}`)
+                              }
+                            >
+                              {copiedIndex === `seg-${index}` ? (
+                                <Check size={13} />
+                              ) : (
+                                <Copy size={13} />
+                              )}
+                              {copiedIndex === `seg-${index}` ? "已复制" : "复制"}
+                            </button>
+                          </div>
+                          <pre className="expanded-text prompt-result">
+                            {segmentPrompts[index].prompt}
+                          </pre>
+                        </div>
+                      )}
                     </div>
                   </div>
                 </details>

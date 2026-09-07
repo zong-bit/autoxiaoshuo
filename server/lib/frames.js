@@ -72,7 +72,7 @@ export async function extractProcessFrames(videoPath, { intervalSeconds = 2.5, m
   await runFfmpeg([
     "-y",
     "-i", videoPath,
-    "-vf", `fps=${fps},scale=640:-2`,
+    "-vf", `fps=${fps},scale=960:960:force_original_aspect_ratio=decrease`,
     "-frames:v", String(maxFrames),
     "-q:v", "3",
     outputPattern,

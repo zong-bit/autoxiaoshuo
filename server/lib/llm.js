@@ -2,12 +2,39 @@ import http from "node:http";
 import https from "node:https";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { fileURLToPath } from "node:url";
 import { loadSettings } from "./settings.js";
 import sharp from "sharp";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LLM_RAW_LOG = path.join(__dirname, "..", "..", "data", "logs", "llm_raw.log");
+
+// —— 取消信号注入 ——
+// 预览类接口（分段/预审/时长/逻辑机位检测）前端点「停止」会断开连接；服务端用 AsyncLocalStorage
+// 把「客户端已断开」的 AbortController 注入当前请求作用域内的所有在途 LLM 调用，
+// 连接一断就立刻中断 LLM 请求（连排队中的也取消），而不是让它在后台跑完。
+export const llmAbortStore = new AsyncLocalStorage();
+
+export function withLlmAbort(controller, task) {
+  return llmAbortStore.run({ controller }, task);
+}
+
+function mergeAbortSignals(signal, ctxSignal) {
+  const active = [signal, ctxSignal].filter(Boolean);
+  if (active.length === 0) return undefined;
+  if (active.length === 1) return active[0];
+  const merged = new AbortController();
+  const onAbort = () => merged.abort();
+  for (const sig of active) {
+    if (sig.aborted) {
+      merged.abort();
+      break;
+    }
+    sig.addEventListener("abort", onAbort, { once: true });
+  }
+  return merged.signal;
+}
 
 function mimeForFile(filePath) {
   const ext = path.extname(filePath || "").toLowerCase();
@@ -24,16 +51,15 @@ function normalizeBaseUrl(baseUrl) {
   return `${url}/chat/completions`;
 }
 
-const VISION_IMAGE_RAW_LIMIT = 1.5 * 1024 * 1024;
-const VISION_IMAGE_MAX_EDGE = 1600;
+// 图片统一压到 960px 最长边（0.5MP 上下）再 base64：视觉校验抽帧本就是 960px，足够看清楚；
+// 更大的原图直传会成倍拉高 base64 体积与模型上下文 token 占用（128k 窗口几张图就满了）。
+const VISION_IMAGE_MAX_EDGE = 960;
+const VISION_IMAGE_JPEG_QUALITY = 85;
+// 单次视觉请求的图片上限（每秒1帧的过程校验需要更多图）
+export const MAX_VISION_IMAGES = 20;
 
 async function readVisionImage(imagePath) {
-  const stat = await fs.stat(imagePath);
-  if (stat.size <= VISION_IMAGE_RAW_LIMIT) {
-    return { buffer: await fs.readFile(imagePath), mime: mimeForFile(imagePath) };
-  }
-  // 超大图（如 4K 超分成品 14MB+）直接 base64 会超过多数视觉接口的请求体上限（连接被重置/413），
-  // 校验只需要看人物站位与朝向，缩到 1600px JPEG 已足够（H3 抽帧 1280px 校验效果已验证）
+  // 一律缩到 960 最长边（不放大），控制发给模型的图片体积/token
   const buffer = await sharp(imagePath)
     .rotate()
     .resize({
@@ -43,7 +69,7 @@ async function readVisionImage(imagePath) {
       withoutEnlargement: true,
     })
     .flatten({ background: "#ffffff" })
-    .jpeg({ quality: 85 })
+    .jpeg({ quality: VISION_IMAGE_JPEG_QUALITY })
     .toBuffer();
   return { buffer, mime: "image/jpeg" };
 }
@@ -540,6 +566,9 @@ export async function chatJson({
 }) {
   const resolved = settings || (await loadSettings());
   if (resolved.app?.demoMode) return { demo: true };
+  // 合并外层取消（客户端断开/停止按钮）：任一 abort 都会中断本次 LLM 调用（含排队中）
+  const ctxSignal = llmAbortStore.getStore()?.controller?.signal;
+  if (ctxSignal) signal = mergeAbortSignals(signal, ctxSignal);
   const visionCfg = resolved.llm?.vision || {};
   const hasImages = Array.isArray(images) && images.some((path) => path);
   const attachImages = Boolean(resolved.llm.visionEnabled && hasImages);
@@ -573,7 +602,7 @@ export async function chatJson({
     }
     if (attachImages) {
       const parts = [{ type: "text", text: user }];
-      for (const imagePath of images.slice(0, 8)) {
+      for (const imagePath of images.slice(0, MAX_VISION_IMAGES)) {
         if (!imagePath) continue;
         try {
           const { buffer, mime } = await readVisionImage(imagePath);

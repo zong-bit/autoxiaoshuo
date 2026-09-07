@@ -1,5 +1,10 @@
+import { apiUrl, getAdminKey } from "./lib/url.js";
+
 async function request(url, options = {}) {
-  const response = await fetch(url, options);
+  const adminKey = getAdminKey();
+  const headers = { ...(options.headers || {}) };
+  if (adminKey) headers["X-Admin-Key"] = adminKey;
+  const response = await fetch(apiUrl(url), { ...options, headers });
   let payload = null;
   try {
     payload = await response.json();
@@ -53,9 +58,11 @@ export const api = {
   deleteAudioAsset: (id) => request(`/api/audio-assets/${id}`, { method: "DELETE" }),
   createImageJob: (body) => request("/api/image-jobs", jsonOptions("POST", body)),
 
-  segment: (body) => request("/api/segment", jsonOptions("POST", body)),
+  segment: (body, signal) =>
+    request("/api/segment", { ...jsonOptions("POST", body), signal }),
   reenrich: (body) => request("/api/reenrich", jsonOptions("POST", body)),
-  scriptAudit: (body) => request("/api/script-audit", jsonOptions("POST", body)),
+  scriptAudit: (body, signal) =>
+    request("/api/script-audit", { ...jsonOptions("POST", body), signal }),
   expand: (body, signal) =>
     request("/api/expand", { ...jsonOptions("POST", body), signal }),
   logicCheck: (body, signal) =>
@@ -70,6 +77,15 @@ export const api = {
   listJobs: () => request("/api/jobs"),
   getJob: (id) => request(`/api/jobs/${id}`),
   cancelJob: (id) => request(`/api/jobs/${id}/cancel`, jsonOptions("POST", {})),
+  getAgentState: (id) => request(`/api/jobs/${id}/agent`),
+  agentChat: (id, body) =>
+    request(`/api/jobs/${id}/agent/chat`, jsonOptions("POST", body)),
+  compressAgentContext: (id) =>
+    request(`/api/jobs/${id}/agent/compress`, jsonOptions("POST", {})),
+  deactivateAgentDirective: (id, directiveId) =>
+    request(`/api/jobs/${id}/agent/directives/${directiveId}/deactivate`, jsonOptions("POST", {})),
+  markAgentNoteRead: (id, noteId) =>
+    request(`/api/jobs/${id}/agent/notes/${noteId}/read`, jsonOptions("POST", {})),
   confirmPosition: (id, action, extra = {}) =>
     request(`/api/jobs/${id}/position-confirm`, jsonOptions("POST", { action, ...extra })),
   confirmWhiteMembrane: (id, action, extra = {}) =>
@@ -112,12 +128,17 @@ export const api = {
   listImageTrellisAssets: () => request("/api/trellis/image-assets"),
   deleteTrellisAsset: (key, kind) =>
     request("/api/trellis/image-assets", jsonOptions("DELETE", { key, kind })),
+  createMultiviewReconstruction: (body) =>
+    request("/api/trellis/multiview", jsonOptions("POST", body)),
+  rigCharacter: (body) => request("/api/trellis/rig", jsonOptions("POST", body)),
+  ensureCharacterRig: (body) => request("/api/trellis/rig/ensure", jsonOptions("POST", body)),
   listAssetSets: () => request("/api/asset-sets"),
   saveAssetSet: (name) => request("/api/asset-sets", jsonOptions("POST", { name })),
   applyAssetSet: (name) =>
     request(`/api/asset-sets/${encodeURIComponent(name)}/apply`, jsonOptions("POST", {})),
   deleteAssetSet: (name) =>
     request(`/api/asset-sets/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  listVideoTemplates: () => request("/api/templates"),
   deleteJob: (id, deleteExports = true) =>
     request(`/api/jobs/${id}?exports=${deleteExports ? "1" : "0"}`, { method: "DELETE" }),
 

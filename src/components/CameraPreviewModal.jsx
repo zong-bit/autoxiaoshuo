@@ -3,6 +3,7 @@ import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { X, Play, Pause, Loader2, Clapperboard, RotateCw, Video } from "lucide-react";
 import { api } from "../api.js";
+import { mediaUrl } from "../lib/url.js";
 import {
   PALETTE,
   buildAnchorGroup,
@@ -404,7 +405,7 @@ export default function CameraPreviewModal({ jobId, segment, segmentIndex, image
                   <span className="camera-preview-compare-label">
                     2D 位置图成品（{positionImage.label || "位置关系图"}）
                   </span>
-                  <img src={positionImage.url} alt={positionImage.label || "位置关系图"} />
+                  <img src={mediaUrl(positionImage.url)} alt={positionImage.label || "位置关系图"} />
                 </div>
               ) : (
                 <div className="camera-preview-compare-item is-empty">
@@ -416,7 +417,7 @@ export default function CameraPreviewModal({ jobId, segment, segmentIndex, image
                   <details className="camera-preview-compare-item is-annotated">
                     <summary>站位标注底图（3D 白膜的摆放依据）</summary>
                     <img
-                      src={images.find((item) => item.id === positionImage.blockingAnnotatedImageId).url}
+                      src={mediaUrl(images.find((item) => item.id === positionImage.blockingAnnotatedImageId).url)}
                       alt="站位标注底图"
                     />
                   </details>
