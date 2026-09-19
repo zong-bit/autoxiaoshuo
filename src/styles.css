@@ -315,6 +315,27 @@ button:disabled {
   cursor: col-resize;
 }
 
+/* 拖拽期间冻结交互树：pointer-events 可继承，只需在容器上关闭（绝不能用
+   `.is-resizing *`——通配选择器会在加 class 瞬间触发全树样式重算，正是
+   "起拖第一下拉顿"的来源）。把手单独放行；拖拽本身由 window 监听驱动。 */
+.is-resizing .panel,
+.is-resizing .center-column,
+.is-resizing .bottom-panel {
+  pointer-events: none;
+}
+
+.is-resizing .resize-handle,
+.is-resizing .segment-card-resize,
+.is-resizing .player-resize {
+  pointer-events: auto;
+}
+
+/* 拖拽时临时隐藏视频画面像素（占位不变）：实测 <video> 重绘是拖拽帧成本大头
+   （18ms/帧 → 7ms/帧），松手恢复。visibility 保留布局，不会引起跳动。 */
+.is-resizing video {
+  visibility: hidden;
+}
+
 .is-resizing .center-resize,
 .is-resizing .bottom-resize {
   cursor: row-resize;
@@ -329,6 +350,8 @@ button:disabled {
   border-radius: var(--radius);
   box-shadow: var(--shadow-sm);
   overflow: hidden;
+  /* 布局隔离：拖拽改变网格列宽时，重排锁在本面板内部，不向兄弟面板传播 */
+  contain: layout style;
 }
 
 .panel-head {
@@ -436,7 +459,7 @@ button:disabled {
 .center-column {
   grid-column: 2;
   grid-row: 1;
-  grid-template-rows: var(--center-top-height, 300px) minmax(0, 1fr);
+  grid-template-rows: var(--center-top-height, 300px) minmax(0, 1fr) auto;
 }
 
 .right-column {
@@ -1674,7 +1697,6 @@ button:disabled {
   overflow-x: auto;
   overflow-y: hidden;
   align-items: flex-start;
-  scroll-behavior: smooth;
   scrollbar-width: none;
 }
 
@@ -1708,8 +1730,15 @@ button:disabled {
 }
 
 .segment-accordion {
-  flex: 0 0 300px;
-  width: 300px;
+  /* 统一宽度由 --segment-card-width 控制（拖任意一张卡右缘把手，全部卡片同步） */
+  flex: 0 0 var(--segment-card-width, 360px);
+  width: var(--segment-card-width, 360px);
+  min-width: 0;
+  position: relative;
+  /* contain 隔离布局：改列宽/滚动时每张卡独立重排，不牵动整页。
+     注意：禁止用 content-visibility:auto——卡片进出视口反复全量渲染，
+     正是"拖到位置才渲染/起拖先卡一下"的元凶（2026-09-08 实测教训） */
+  contain: layout style;
   border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--surface);
@@ -1718,48 +1747,35 @@ button:disabled {
   --seg-soft: var(--teal-soft);
 }
 
-.storyboard-video {
-  aspect-ratio: 16 / 9;
-  background: #0a0d12;
+/* 分段卡标题行右侧的播放键：有视频青色可点，无视频灰色禁用 */
+.segment-play-key {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: center;
-  border-top: 1px solid var(--line);
-  border-bottom: 1px solid var(--line);
-}
-
-.storyboard-video video {
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-  display: block;
-}
-
-.storyboard-placeholder {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 6px;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
   color: var(--ink-soft, #7a8598);
-  font-size: 12px;
+  cursor: default;
+  transition: color 0.15s, border-color 0.15s, background 0.15s;
 }
 
-.storyboard-video.is-pending .storyboard-placeholder {
+.segment-play-key.has-video {
   color: var(--teal);
+  border-color: var(--teal);
+  background: rgba(20, 184, 166, 0.1);
+  cursor: pointer;
 }
 
-.storyboard-video.is-pending {
-  animation: storyboard-pulse 1.6s ease-in-out infinite;
+.segment-play-key.has-video:hover {
+  background: rgba(20, 184, 166, 0.22);
 }
 
-@keyframes storyboard-pulse {
-  0%,
-  100% {
-    background: #0a0d12;
-  }
-  50% {
-    background: #101820;
-  }
+.segment-play-key.is-disabled {
+  opacity: 0.55;
 }
 
 .segment-accordion[open] {
@@ -1854,6 +1870,23 @@ button:disabled {
   cursor: pointer;
 }
 
+/* 卡片右缘竖向把手：拖动统一调整所有分段卡宽度（绝对定位不占 summary 网格位） */
+.segment-card-resize {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 0;
+  width: 8px;
+  cursor: col-resize;
+  z-index: 5;
+  border-radius: 4px;
+}
+
+.segment-card-resize:hover,
+.is-resizing .segment-card-resize {
+  background: rgba(20, 184, 166, 0.4);
+}
+
 .segment-summary-row::-webkit-details-marker {
   display: none;
 }
@@ -1919,6 +1952,17 @@ button:disabled {
   flex-wrap: wrap;
   align-items: center;
   gap: 5px 7px;
+}
+
+/* 徽章禁止被压缩：宽度不足时整体换行，绝不把文字挤成竖排 */
+.segment-title-row .mode-badge,
+.segment-title-row .camera-chip,
+.segment-title-row .scene-boundary-chip,
+.segment-title-row .fit-status-chip,
+.segment-title-row .logic-failed-badge,
+.segment-title-row .original-pending-badge,
+.segment-title-row .camera-failed-badge {
+  flex: 0 0 auto;
 }
 
 .segment-title-row strong {
@@ -5600,6 +5644,186 @@ button:disabled {
   font-size: 12px;
   font-weight: 650;
   white-space: nowrap;
+}
+
+/* ===== 2026-09-08 布局改造：剧情折叠 / 大播放框 / 分段播放键 / 打包下载 / 资产分类 ===== */
+
+/* 剧情原文折叠后：顶部行收缩为标题栏高度，分段区占满剩余空间 */
+.workbench.story-collapsed .center-column {
+  grid-template-rows: auto auto minmax(0, 1fr);
+}
+
+/* 中间大播放框 */
+.center-player {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.center-player-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-2);
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.center-player-head svg:first-child {
+  color: var(--teal);
+  flex: none;
+}
+
+.center-player-head strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.center-player-head .icon-button {
+  margin-left: auto;
+  flex: none;
+}
+
+.center-player video {
+  width: 100%;
+  height: 300px;
+  background: #0a0d12;
+  display: block;
+  object-fit: contain;
+  border-radius: 0 0 8px 8px;
+}
+
+/* 大屏空态：常驻但压低高度，不挤占分段区 */
+.center-player-empty {
+  height: 96px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: var(--ink-soft, #7a8598);
+  font-size: 12.5px;
+  background: #0a0d12;
+}
+
+/* 成片大播放窗：可拖右缘调宽、拖下缘调高 */
+.center-player {
+  position: relative;
+}
+
+.player-resize {
+  position: absolute;
+  z-index: 20;
+}
+
+.player-resize-h {
+  left: 0;
+  right: 0;
+  bottom: -4px;
+  height: 9px;
+  cursor: row-resize;
+}
+
+.player-resize-w {
+  top: 0;
+  bottom: 0;
+  right: -4px;
+  width: 9px;
+  cursor: col-resize;
+}
+
+.player-resize:hover {
+  background: rgba(20, 184, 166, 0.35);
+  border-radius: 4px;
+}
+
+/* RunPanel 生成流程设置折叠条 */
+.run-options-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 11px;
+  margin: 10px 0 2px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.run-options-toggle svg:last-child {
+  margin-left: auto;
+  color: var(--muted);
+}
+
+.run-options-toggle:hover {
+  border-color: var(--teal);
+}
+
+/* 参考图资产分类 Tab */
+.ref-kind-tabs {
+  margin: 10px 0 8px;
+  width: 100%;
+  justify-content: space-between;
+}
+
+.ref-kind-tabs .mode-toggle-btn {
+  flex: 1;
+  white-space: nowrap;
+}
+
+/* 打包下载条 */
+.job-download-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-2);
+}
+
+.job-download-bar-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 750;
+  color: var(--text);
+  flex: none;
+}
+
+.job-download-bar-title svg {
+  color: var(--teal);
+}
+
+.job-download-chip {
+  grid-column: auto;
+  justify-self: auto;
+}
+
+.job-download-btn {
+  flex: none;
+  margin-left: auto;
+}
+
+.media-open-row {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .model-viewer-foot .btn:not(:disabled):hover {

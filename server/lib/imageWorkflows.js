@@ -13,6 +13,9 @@ const TEMPLATES = {
     promptNode: "309",
     outputNode: "404",
     seedNode: "307",
+    // 负面提示词节点：模板里本来是 ConditioningZeroOut（等于没有负面），
+    // 已换成 CLIPTextEncode，由 buildNegativePrompt 填合规红线＋风格禁区
+    negativeNode: "303",
     label: "角色多角度",
   },
   scene: {
@@ -20,6 +23,7 @@ const TEMPLATES = {
     promptNode: "115",
     outputNode: "353",
     seedNode: "121",
+    negativeNode: "16",
     label: "场景",
   },
   tailFix: {
@@ -130,10 +134,13 @@ function localPendingFor(baseUrl) {
   return pending;
 }
 
-// 多图片机并发调度：健康探测（30s 缓存）+ 本地排队 + 选综合队列最浅的节点；全部不可达退回主地址让提交报真实错误
+// 多图片机并发调度：健康探测（30s 缓存）+ 本地排队 + 选综合队列最浅的节点；全部不可达直接报错。
+// 单节点也要探活（此前 `nodes.length === 1` 直接返回，跳过了探测）：实测 3080 节点的地址
+// 因 Tailscale IP 漂移写错后，两个出图候选全不可达，退回主地址提交 → 13 张资产图每张白等
+// 15 分钟超时（"ComfyUI 生成停滞（连续 15 分钟无进度且不在队列中）"），近 3 小时算力空转。
+// 资产出图失败上游本来就按"沿用现有参考图"继续，所以快速失败不丢东西，只是把 15 分钟变成 1 秒。
 export async function pickImageNode(settings, type) {
   const nodes = imageNodesFor(settings, type);
-  if (nodes.length === 1) return nodes[0];
   const probes = await Promise.all(nodes.map((node) => probeImageNode(node.baseUrl)));
   const depths = nodes.map((node, i) => probes[i].queueDepth + localPendingFor(node.baseUrl));
   let best = -1;
@@ -142,7 +149,10 @@ export async function pickImageNode(settings, type) {
     if (best < 0 || depths[i] < depths[best]) best = i;
   }
   if (best >= 0) return nodes[best];
-  return { id: "primary-fallback", baseUrl: imageWorkflowBaseUrl(settings), modelReplacements: {} };
+  throw new Error(
+    `图片节点全部不可达：${nodes.map((node) => `${node.name || node.id}（${node.baseUrl}）`).join("、")}` +
+      "——请检查设置里的图片节点地址（Tailscale IP 会漂移，建议填机器名）。",
+  );
 }
 
 export async function pickImageNodeUrl(settings, type) {
@@ -175,6 +185,38 @@ export function applyModelReplacements(workflow, replacements) {
   return workflow;
 }
 
+// 展示类节点（只负责把上游结果显示出来，不产出图像/视频）：ShowText|pysssss、PreviewAny 等。
+// 只认这一小撮前缀，避免把真正出货的节点（SaveImage/PreviewImage 等）误判成"展示节点"跟着删掉。
+const PREVIEW_ONLY_RE = /^(ShowText|ShowAny|PreviewAny|PreviewText|DisplayAny|DisplayText)/;
+
+// 「✨提示词优化」支路必须**整条摘掉**（用户 2026-09-15 实测定稿：生图不是跳过那个提示词节点了吗，为什么还在引用）。
+// 支路长这样：CR Prompt Text（我们写提示词的地方）→ PromptExpand（把提示词送外部 LLM 扩写成 500 词英文）
+//   → ShowText / PreviewAny（展示）。
+// 2026-09-13 改成"提示词完全自己拼"（见 imagePromptWriter.js）时，只是**不用它的输出**：节点仍留在工作流里，
+// 而 ComfyUI 是从输出节点（ShowText/PreviewAny 都是 OUTPUT_NODE）反向收集依赖来执行的 —— 于是每次生图都白调
+// 一次外部大模型（DeepSeek），用户回头看工作流也仍然"引用着我们的提示词"。
+// 为什么是删节点而不是旁路（mode=4）：旁路只跳过执行，连线还在，看起来还是"在引用"。
+// 展示下游要跟着摘：上游一没，它们就拿着悬空引用；只服务这条支路（全部内容来源都是被摘节点）才摘，
+// 还从别的节点取内容的展示节点保留不动。
+export function stripPromptExpandBranches(workflow) {
+  if (!workflow || typeof workflow !== "object") return [];
+  const victims = new Set();
+  for (const [id, node] of Object.entries(workflow)) {
+    if (String(node?.class_type || "") === "PromptExpand") victims.add(id);
+  }
+  if (!victims.size) return [];
+  for (const [id, node] of Object.entries(workflow)) {
+    if (victims.has(id)) continue;
+    if (!PREVIEW_ONLY_RE.test(String(node?.class_type || ""))) continue;
+    const refs = Object.values(node.inputs || {}).filter((value) => Array.isArray(value) && value.length);
+    if (!refs.length) continue;
+    if (refs.some((ref) => !victims.has(String(ref[0])))) continue;
+    victims.add(id);
+  }
+  for (const id of victims) delete workflow[id];
+  return [...victims];
+}
+
 function localMediaUrl(destination) {
   const parts = path.relative(DATA_DIR, destination).split(path.sep).map((part) => encodeURIComponent(part));
   return `/media/${parts.join("/")}`;
@@ -193,6 +235,7 @@ async function runImageWorkflowTask(
   {
     type,
     prompt,
+    negative = "",
     instruction = null,
     inputPath,
     refPaths = [],
@@ -210,6 +253,10 @@ async function runImageWorkflowTask(
   }
 
   const workflow = await loadTemplate(spec.file);
+  // 提示词完全由我们自己拼（见 imagePromptWriter.js）：模板里那条「✨提示词优化」支路（PromptExpand → 外部 LLM
+  // → ShowText/PreviewAny）整条摘掉。不摘的话 ComfyUI 会从展示节点反向执行到它：每次生图白调一次外部大模型，
+  // 用户回头看工作流也仍然"在引用"。模板文件里已删干净，这里是防止模板被覆盖/回滚的第二道闸门。
+  stripPromptExpandBranches(workflow);
   applyModelReplacements(workflow, node.modelReplacements);
   workflow[spec.seedNode].inputs.seed = randomSeed();
   if (instruction != null) {
@@ -219,6 +266,11 @@ async function runImageWorkflowTask(
   }
   if (type !== "tailFix") {
     workflow[spec.promptNode].inputs.prompt = String(prompt || "").trim();
+    // 负面提示词：原来模板里的负面节点是 ConditioningZeroOut（没有负面），
+    // 风格禁区/合规红线从来没进过生图 —— 现在由调用方给我们自己写的负面词
+    if (spec.negativeNode && workflow[spec.negativeNode]?.inputs) {
+      workflow[spec.negativeNode].inputs.text = String(negative || "").trim();
+    }
   }
 
   const client = new ComfyClient(node.baseUrl);

@@ -169,11 +169,16 @@ export async function buildWorkflow({
   aspectRatio,
   draftMegapixels,
   finalMegapixels,
+  // 本次渲染是不是"正片"（pass=final）。只在 fastMode（二采关）下用于选分辨率，见下面分辨率段。
+  isFinalPass = false,
   draftLora,
   draftSteps,
   loraChain,
   contextLatentClipIndex = null,
   saveLatent = true,
+  // 潜空间槽位命名空间：极速验证档（草稿）与正式档分辨率不同，各自用一套槽位
+  // （正式档 ""，草稿档 "_v"），否则草稿的 latent 会和正式档互相覆盖。
+  latentScope = "",
   templateName,
   onEvent = () => {},
 }) {
@@ -190,11 +195,23 @@ export async function buildWorkflow({
   if (!fastMode) {
     workflow[FINAL_RESOLUTION].inputs.aspect_ratio = aspect;
   }
-  if (draftMegapixels !== undefined) {
-    workflow[DRAFT_RESOLUTION].inputs.megapixels = validMegapixels(draftMegapixels, 0.4);
-  }
-  if (!fastMode && finalMegapixels !== undefined) {
-    workflow[FINAL_RESOLUTION].inputs.megapixels = validMegapixels(finalMegapixels, 0.9);
+  // 分辨率必须与"二采开关"解耦（用户 2026-09-15：「第一段正片，出的分辨率不太对，应该是草稿」）：
+  // fastMode 下精修采样链（23/20/44/45/27）被整链摘除，27 号"最终分辨率"节点根本不存在，
+  // **全片只有一个分辨率控制点（26 号草稿分辨率）**。此时若还照草稿档写 0.6，正片就和草稿一样糊——
+  // 用户的档位恰恰是 quality=fast（不二采）+ finalMegapixels=1.2，于是正片一直吃的是 0.6。
+  // 所以 fastMode 下按本次 pass 选：正片用 finalMegapixels，草稿/极速验证用 draftMegapixels。
+  if (fastMode) {
+    const mp = isFinalPass && finalMegapixels !== undefined ? finalMegapixels : draftMegapixels;
+    if (mp !== undefined) {
+      workflow[DRAFT_RESOLUTION].inputs.megapixels = validMegapixels(mp, 0.4);
+    }
+  } else {
+    if (draftMegapixels !== undefined) {
+      workflow[DRAFT_RESOLUTION].inputs.megapixels = validMegapixels(draftMegapixels, 0.4);
+    }
+    if (finalMegapixels !== undefined) {
+      workflow[FINAL_RESOLUTION].inputs.megapixels = validMegapixels(finalMegapixels, 0.9);
+    }
   }
 
   workflow["143"].inputs.value = Number(durationSeconds) || 10;
@@ -334,7 +351,7 @@ export async function buildWorkflow({
 
   // 潜空间续接：每段渲染后把采样器输出的 AV 潜空间存到固定槽位；
   // 下一段直接加载上段槽位接入 context_latent，跳过 mp4 解码 + VAE 重编码的链式损耗
-  const contextFolder = jobId ? `h3_context/${jobId}` : "h3_context/auto";
+  const contextFolder = jobId ? `h3_context/${jobId}${latentScope}` : "h3_context/auto";
   if (saveLatent && jobId) {
     workflow[SAVE_LATENT] = {
       inputs: {

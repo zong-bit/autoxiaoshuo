@@ -34,6 +34,9 @@ const POSITION_MODE_OPTIONS = [
   { value: "imageEdit", label: "图片编辑", hint: "旧版图片编辑链（已弃用）：摆放位置偏差大" },
 ];
 
+// 白膜/TRELLIS 相关设置区总开关（与 App.jsx 顶栏入口一致，默认隐藏）
+const SHOW_TRELLIS_UI = false;
+
 export default function SettingsPanel({ settings, status, onSave, onCheck, saving }) {
   const [draft, setDraft] = useState(settings);
   const [checkedAt, setCheckedAt] = useState(null);
@@ -620,6 +623,7 @@ export default function SettingsPanel({ settings, status, onSave, onCheck, savin
             <Layers size={14} />
             位置关系与渲染流程
           </legend>
+          {SHOW_TRELLIS_UI && (
           <div className="toggle-row">
             <div>
               <strong>位置关系方案（二选一）</strong>
@@ -644,6 +648,7 @@ export default function SettingsPanel({ settings, status, onSave, onCheck, savin
               </button>
             </div>
           </div>
+          )}
           <div className="toggle-row">
             <div>
               <strong>极速验证 + 正片</strong>
@@ -1065,6 +1070,8 @@ export default function SettingsPanel({ settings, status, onSave, onCheck, savin
               />
               <span>启用场景级并发（关闭后所有片段都在主节点排队）</span>
             </label>
+            {SHOW_TRELLIS_UI && (
+            <>
             <label className="field-label" style={{ marginTop: 10 }}>
               TRELLIS 白膜重建服务地址
               <input
@@ -1077,6 +1084,8 @@ export default function SettingsPanel({ settings, status, onSave, onCheck, savin
             <span className="field-hint">
               场景白膜（TRELLIS.2）ComfyUI 地址；在 4080 上跑时填 3080Ti 的 Tailscale IP（如 http://100.122.43.2:8288，需 ComfyUI --listen 0.0.0.0）
             </span>
+            </>
+            )}
           </div>
         </fieldset>
           </div>
@@ -1103,7 +1112,19 @@ export default function SettingsPanel({ settings, status, onSave, onCheck, savin
                   onChange={(event) => set("generation", "maxRefImages", Number(event.target.value))}
                 />
               </label>
+              <label className="field-label">
+                单段渲染超时（分钟）
+                <input
+                  className="number-input wide"
+                  type="number"
+                  min={0}
+                  max={180}
+                  value={draft.generation?.renderTimeoutMinutes ?? 0}
+                  onChange={(event) => set("generation", "renderTimeoutMinutes", Math.max(0, Number(event.target.value) || 0))}
+                />
+              </label>
             </div>
+            <span className="field-hint">0 = 自动（按渲染档位自动估算超时时间）；手动调大可避免长镜头被误判超时重试</span>
             <label className="field-label">
               输出目录
               <div className="output-dir-row">

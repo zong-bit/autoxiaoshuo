@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Clapperboard, Radio, Bot, Cpu, CircleAlert, CheckCircle2, Settings2, X, Timer, Mic, ChevronUp } from "lucide-react";
+import { Clapperboard, Radio, Bot, Cpu, CircleAlert, CheckCircle2, Settings2, X, Timer, Mic, ChevronUp, Play } from "lucide-react";
 import { api } from "./api.js";
 import { assetAvailable } from "./lib/assets.js";
 import { apiUrl, mediaUrl, getAdminKey, setServerBase, getServerBase } from "./lib/url.js";
@@ -23,7 +23,10 @@ import { Boxes } from "lucide-react";
 
 const RUNNING_STATUS = new Set(["queued", "running", "segmenting", "generating"]);
 // 前端构建版本：每次重新 vite build 都更新此值，顶栏徽章用于确认浏览器是否已加载最新产物
-const BUILD_VERSION = "2026-09-07 02:51";
+const BUILD_VERSION = "2026-09-08 08:40";
+
+// 白膜/TRELLIS/3D 摆位相关 UI 入口总开关：正式生产走图片记忆模式，默认隐藏（代码保留，置 true 可恢复）
+const SHOW_TRELLIS_UI = false;
 
 let soundContext = null;
 
@@ -167,6 +170,7 @@ export default function App() {
   const [storyEditOpen, setStoryEditOpen] = useState(false);
   const [storyDraft, setStoryDraft] = useState("");
   const refreshTimer = useRef(null);
+  const workbenchRef = useRef(null);
   const lastJobStatusRef = useRef(null);
   const imagesCountRef = useRef(0);
   const imageSaveTimers = useRef(new Map());
@@ -186,11 +190,11 @@ export default function App() {
   const logicCheckManualAbortRef = useRef(false);
   const [leftWidth, setLeftWidth] = useState(() => {
     const saved = Number(localStorage.getItem("workbench-left-width"));
-    return saved >= 300 && saved <= 620 ? saved : 420;
+    return saved >= 260 && saved <= 620 ? saved : 300;
   });
   const [rightWidth, setRightWidth] = useState(() => {
     const saved = Number(localStorage.getItem("workbench-right-width"));
-    return saved >= 320 && saved <= 560 ? saved : 420;
+    return saved >= 260 && saved <= 560 ? saved : 320;
   });
   const [bottomHeight, setBottomHeight] = useState(() => {
     const saved = Number(localStorage.getItem("workbench-bottom-height"));
@@ -200,6 +204,21 @@ export default function App() {
     const saved = Number(localStorage.getItem("workbench-center-top-height"));
     return saved >= 180 && saved <= 520 ? saved : 300;
   });
+  // 成片大播放窗尺寸：宽度 0＝占满列宽，拖动右缘后为像素宽；高度拖下缘调整
+  const [playerWidth, setPlayerWidth] = useState(() => {
+    const saved = Number(localStorage.getItem("workbench-player-width"));
+    return saved >= 320 && saved <= 2400 ? saved : 0;
+  });
+  const [playerHeight, setPlayerHeight] = useState(() => {
+    const saved = Number(localStorage.getItem("workbench-player-height"));
+    return saved >= 160 && saved <= 900 ? saved : 300;
+  });
+  const playerRef = useRef(null);
+  // 分段卡统一宽度（拖任意一张卡的右缘把手，所有卡片同步变宽）
+  const [segmentCardWidth, setSegmentCardWidth] = useState(() => {
+    const saved = Number(localStorage.getItem("workbench-segment-card-width"));
+    return saved >= 240 && saved <= 720 ? saved : 360;
+  });
   const [mediaPanelCollapsed, setMediaPanelCollapsed] = useState(() => {
     try {
       return localStorage.getItem("mediaPanelCollapsed") === "1";
@@ -207,7 +226,18 @@ export default function App() {
       return false;
     }
   });
-  const [resizeMode, setResizeMode] = useState(null);
+  // 中间大播放框：分段卡/成片缩略图点「播放」后在此集中播放，避免每段内嵌 video 卡顿
+  const [activeMedia, setActiveMedia] = useState(null);
+  // 剧情原文折叠：折叠后分段区占满中间列
+  const [storyCollapsed, setStoryCollapsed] = useState(() => {
+    try {
+      const saved = localStorage.getItem("story-panel-collapsed");
+      if (saved !== null) return saved === "1";
+    } catch {
+      // ignore
+    }
+    return false;
+  });
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [audioAssetCount, setAudioAssetCount] = useState(0);
   const [scenePrevizOpen, setScenePrevizOpen] = useState(false);
@@ -369,6 +399,18 @@ export default function App() {
   }, [centerTopHeight]);
 
   useEffect(() => {
+    localStorage.setItem("workbench-player-width", String(playerWidth));
+  }, [playerWidth]);
+
+  useEffect(() => {
+    localStorage.setItem("workbench-player-height", String(playerHeight));
+  }, [playerHeight]);
+
+  useEffect(() => {
+    localStorage.setItem("workbench-segment-card-width", String(segmentCardWidth));
+  }, [segmentCardWidth]);
+
+  useEffect(() => {
     try {
       localStorage.setItem("mediaPanelCollapsed", mediaPanelCollapsed ? "1" : "0");
     } catch {
@@ -376,25 +418,68 @@ export default function App() {
     }
   }, [mediaPanelCollapsed]);
 
+  // 丝滑拖拽核心：拖动全程零 React 渲染——startResize 首尾都不 setState（setResizeMode
+  // 会触发 31 卡全树重渲染，正是"起拖瞬间下拉顿"的来源），is-resizing 高亮直接 classList
+  // 操作 DOM；mousemove 里改 CSS 变量/尺寸（rAF 合帧）；松手才 setState 提交一次持久化。
   const startResize = (mode, event, getStart) => {
     event.preventDefault();
     const startX = event.clientX;
     const startY = event.clientY;
     const startValue = getStart();
-    setResizeMode(mode);
-    const onMove = (moveEvent) => {
+    const wb = workbenchRef.current;
+    const player = playerRef.current;
+    wb?.classList.add("is-resizing");
+    let current = startValue;
+    let raf = 0;
+    let lastEvent = null;
+    const apply = () => {
+      raf = 0;
+      const e = lastEvent;
+      if (!e) return;
       if (mode === "left") {
-        setLeftWidth(Math.min(620, Math.max(300, startValue + moveEvent.clientX - startX)));
+        current = Math.min(620, Math.max(260, startValue + e.clientX - startX));
+        wb?.style.setProperty("--left-width", `${current}px`);
       } else if (mode === "right") {
-        setRightWidth(Math.min(560, Math.max(320, startValue - (moveEvent.clientX - startX))));
+        current = Math.min(560, Math.max(260, startValue - (e.clientX - startX)));
+        wb?.style.setProperty("--right-width", `${current}px`);
       } else if (mode === "bottom") {
-        setBottomHeight(Math.min(480, Math.max(180, startValue - (moveEvent.clientY - startY))));
+        current = Math.min(480, Math.max(180, startValue - (e.clientY - startY)));
+        wb?.style.setProperty("--bottom-height", `${current}px`);
       } else if (mode === "center") {
-        setCenterTopHeight(Math.min(520, Math.max(180, startValue + (moveEvent.clientY - startY))));
+        current = Math.min(520, Math.max(180, startValue + (e.clientY - startY)));
+        wb?.style.setProperty("--center-top-height", `${current}px`);
+      } else if (mode === "card-w") {
+        current = Math.min(720, Math.max(240, startValue + (e.clientX - startX)));
+        wb?.style.setProperty("--segment-card-width", `${current}px`);
+      } else if (mode === "player-w") {
+        current = Math.min(2400, Math.max(320, startValue + (e.clientX - startX)));
+        if (player) {
+          player.style.width = `${current}px`;
+          player.style.alignSelf = "flex-start";
+        }
+      } else if (mode === "player-h") {
+        current = Math.min(900, Math.max(120, startValue + (e.clientY - startY)));
+        const media = player?.querySelector("video, .center-player-empty");
+        if (media) media.style.height = `${current}px`;
       }
     };
+    const onMove = (e) => {
+      lastEvent = e;
+      if (!raf) raf = requestAnimationFrame(apply);
+    };
     const onUp = () => {
-      setResizeMode(null);
+      if (raf) {
+        cancelAnimationFrame(raf);
+        apply();
+      }
+      wb?.classList.remove("is-resizing");
+      if (mode === "left") setLeftWidth(current);
+      else if (mode === "right") setRightWidth(current);
+      else if (mode === "bottom") setBottomHeight(current);
+      else if (mode === "center") setCenterTopHeight(current);
+      else if (mode === "card-w") setSegmentCardWidth(current);
+      else if (mode === "player-w") setPlayerWidth(current);
+      else if (mode === "player-h") setPlayerHeight(current);
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
@@ -1799,18 +1884,22 @@ export default function App() {
           </button>
           {isOperator && (
             <>
-              <button className="topbar-settings" onClick={() => setScenePrevizOpen(true)}>
-                <Boxes size={15} />
-                3D 运镜预演
-              </button>
-              <button className="topbar-settings" onClick={() => setRoomModelOpen(true)}>
-                <Boxes size={15} />
-                房间建模
-              </button>
-              <button className="topbar-settings" onClick={() => setCharRigOpen(true)}>
-                <Boxes size={15} />
-                角色动作
-              </button>
+              {SHOW_TRELLIS_UI && (
+                <>
+                  <button className="topbar-settings" onClick={() => setScenePrevizOpen(true)}>
+                    <Boxes size={15} />
+                    3D 运镜预演
+                  </button>
+                  <button className="topbar-settings" onClick={() => setRoomModelOpen(true)}>
+                    <Boxes size={15} />
+                    房间建模
+                  </button>
+                  <button className="topbar-settings" onClick={() => setCharRigOpen(true)}>
+                    <Boxes size={15} />
+                    角色动作
+                  </button>
+                </>
+              )}
               <button className="topbar-settings" onClick={() => setAgentOpen(true)}>
                 <Bot size={15} />
                 总控导演
@@ -1857,12 +1946,14 @@ export default function App() {
       )}
 
       <main
-        className={`workbench ${resizeMode ? "is-resizing" : ""} ${mediaPanelCollapsed ? "media-collapsed" : ""}`}
+        ref={workbenchRef}
+        className={`workbench ${mediaPanelCollapsed ? "media-collapsed" : ""} ${storyCollapsed ? "story-collapsed" : ""}`}
         style={{
           "--left-width": `${leftWidth}px`,
           "--right-width": `${rightWidth}px`,
           "--bottom-height": `${bottomHeight}px`,
           "--center-top-height": `${centerTopHeight}px`,
+          "--segment-card-width": `${segmentCardWidth}px`,
         }}
       >
         <ReferencePanel
@@ -1879,12 +1970,24 @@ export default function App() {
           title="拖动调整参考图宽度"
         />
         <div className="center-column">
-          <div
-            className="resize-handle center-resize"
-            onMouseDown={(event) => startResize("center", event, () => centerTopHeight)}
-            title="拖动调整剧情模块高度"
-          />
+          {!storyCollapsed && (
+            <div
+              className="resize-handle center-resize"
+              onMouseDown={(event) => startResize("center", event, () => centerTopHeight)}
+              title="拖动调整剧情模块高度"
+            />
+          )}
           <StoryPanel
+            collapsed={storyCollapsed}
+            onToggleCollapse={(next) => {
+              setStoryCollapsed(next);
+              try {
+                localStorage.setItem("story-panel-collapsed", next ? "1" : "0");
+              } catch {
+                // ignore
+              }
+            }}
+            hasSegments={segments.length > 0}
             story={story}
             notes={notes}
             duration={duration}
@@ -1908,6 +2011,64 @@ export default function App() {
             onLoadProject={loadProject}
             onDeleteProject={deleteCurrentProject}
           />
+          <div
+            ref={playerRef}
+            className={`center-player ${activeMedia ? "" : "is-empty"}`}
+            style={
+              playerWidth
+                ? { width: playerWidth, alignSelf: "flex-start" }
+                : undefined
+            }
+          >
+            <div className="center-player-head">
+              <Play size={14} />
+              <strong>{activeMedia ? activeMedia.title : "成片预览"}</strong>
+              {activeMedia && (
+                <button
+                  className="icon-button"
+                  title="停止播放"
+                  onClick={() => setActiveMedia(null)}
+                >
+                  <X size={15} />
+                </button>
+              )}
+            </div>
+            {activeMedia ? (
+              <video
+                key={activeMedia.videoUrl}
+                src={mediaUrl(activeMedia.videoUrl)}
+                controls
+                autoPlay
+                playsInline
+                style={{ height: playerHeight }}
+              />
+            ) : (
+              <div className="center-player-empty">
+                点击分段卡上的播放键，成片在这里大屏播放
+              </div>
+            )}
+            <div
+              className="player-resize player-resize-h"
+              onMouseDown={(event) =>
+                startResize(
+                  "player-h",
+                  event,
+                  () =>
+                    playerRef.current?.querySelector("video, .center-player-empty")
+                      ?.offsetHeight || playerHeight,
+                )
+              }
+              title="拖动调整播放窗高度"
+            />
+            <div
+              className="player-resize player-resize-w"
+              onMouseDown={(event) =>
+                startResize("player-w", event, () => playerRef.current?.offsetWidth || 800)
+              }
+              title="拖动调整播放窗宽度（双击恢复占满）"
+              onDoubleClick={() => setPlayerWidth(0)}
+            />
+          </div>
           <SegmentsPanel
             segments={segments}
             images={images}
@@ -1952,6 +2113,16 @@ export default function App() {
             onReattribute={reattributeDialogue}
             reattributing={reattributing}
             jobId={jobId}
+            onPlaySegment={(result) =>
+              setActiveMedia({
+                videoUrl: result.videoUrl,
+                title: result.title || `片段 ${result.segmentIndex}`,
+                segmentIndex: result.segmentIndex,
+              })
+            }
+            onStartCardResize={(event) =>
+              startResize("card-w", event, () => segmentCardWidth)
+            }
           />
         </div>
         <div
@@ -2003,6 +2174,13 @@ export default function App() {
             jobs={jobs}
             currentJobId={jobId}
             onToggleCollapse={() => setMediaPanelCollapsed(true)}
+            onPlayMedia={(result) =>
+              setActiveMedia({
+                videoUrl: result.videoUrl,
+                title: result.title || `片段 ${result.segmentIndex}`,
+                segmentIndex: result.segmentIndex,
+              })
+            }
             onRepairTailFrame={(result) =>
               generateImage({
                 type: "tailFix",

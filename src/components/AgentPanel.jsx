@@ -235,19 +235,40 @@ export default function AgentPanel({ jobId, job, onClose }) {
     }
   });
 
+  const [refreshError, setRefreshError] = useState("");
   const refresh = useCallback(async () => {
     try {
       const data = await api.getAgentState(jobId);
       setAgentState(data.agentState);
       setConfigured(Boolean(data.configured));
-    } catch (refreshError) {
-      setError(refreshError.message);
+      setRefreshError("");
+    } catch (refreshErr) {
+      setRefreshError(refreshErr.message);
     }
   }, [jobId]);
 
   useEffect(() => {
     refresh();
   }, [refresh]);
+
+  // 面板打开期间自动刷新：5 秒轮询兜底＋任务日志里 agent 事件（求助/压缩/指令）一有增加立即拉取，
+  // 否则运行中产生的求助与统计变化在面板里永远看不到（此前只在打开时拉一次快照）。
+  useEffect(() => {
+    const timer = setInterval(refresh, 5000);
+    return () => clearInterval(timer);
+  }, [refresh]);
+
+  const agentEventCount = useMemo(
+    () => ((job?.events || []).filter((event) => event.type === "agent" || event.type === "warning").length),
+    [job],
+  );
+  const lastAgentEventCountRef = useRef(agentEventCount);
+  useEffect(() => {
+    if (lastAgentEventCountRef.current !== agentEventCount) {
+      lastAgentEventCountRef.current = agentEventCount;
+      refresh();
+    }
+  }, [agentEventCount, refresh]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -475,7 +496,7 @@ export default function AgentPanel({ jobId, job, onClose }) {
                 <div className="agent-context-bar">
                   <span className={`agent-context-chip${stats.compressible ? "" : " minimal"}`}>
                     {stats.dialogueRounds > 0
-                      ? `原文 ${stats.dialogueRounds} 轮 · 摘要 ${formatK(stats.summaryChars)} 字 · ${formatK(stats.totalChars)}/${formatK(stats.maxContextChars)} 字${stats.imageChars ? `（含图 ${formatK(stats.imageChars)}）` : ""}`
+                      ? `原文 ${stats.dialogueRounds} 轮 · 摘要 ${formatK(stats.summaryChars)} 字 · ${formatK(stats.totalChars)}/${formatK(stats.maxContextChars)} 字${stats.imageChars || stats.consultChars ? `（含图 ${formatK((stats.imageChars || 0) + (stats.consultChars || 0))}）` : ""}`
                       : "暂无对话"}
                   </span>
                   {configured && (
@@ -501,7 +522,9 @@ export default function AgentPanel({ jobId, job, onClose }) {
                 </div>
                 <span className={`agent-budget-text ${budgetClass}`}>
                   {budgetPct >= 100
-                    ? "已超最大上下文，自动压缩"
+                    ? stats.compressible
+                      ? "已超最大上下文，自动压缩"
+                      : "已超最大上下文，但原文仅剩最近 2 轮（附图当量占大头）——减图或重开对话"
                     : budgetPct >= 75
                       ? `接近上限（${budgetPct}%），将自动压缩`
                       : `上下文占用 ${budgetPct}%`}
@@ -509,6 +532,7 @@ export default function AgentPanel({ jobId, job, onClose }) {
               </div>
             )}
             {compressMsg && <div className="agent-compress-msg">{compressMsg}</div>}
+            {refreshError && <div className="agent-compress-msg">状态刷新失败：{refreshError}</div>}
             {error && tab === "chat" && <div className="agent-error">{error}</div>}
             {agentState?.summary && (
               <div className="agent-summary">

@@ -7,6 +7,7 @@ import {
   isDialogueCandidate,
   pickCharacterImage,
 } from "./text.js";
+import { normalizeImageIds } from "./imagePrompts.js";
 import { chatJson, chatJsonLogic } from "./llm.js";
 
 function shortLabel(text, max = 12) {
@@ -233,7 +234,9 @@ function contentFitIssue(segment) {
 
 export function checkReferenceImages(segment, imageList) {
   const issues = [];
-  const imageIds = new Set(Array.isArray(segment.imageIds) ? segment.imageIds : []);
+  // 起点先过闸门：这里的结果会原样写回 segment.imageIds（见下面的 fitOne），所以段上已有的
+  // 重复项/编造 id 不能靠"Set 去重"蒙混过关——Set 只去重、不校验合法性，编造的 id 会一路留到渲染。
+  const imageIds = new Set(normalizeImageIds(segment.imageIds, imageList));
   const imageUsage = { ...(segment.imageUsage || {}) };
   const dialogueDetails = Array.isArray(segment.dialogueDetails) ? segment.dialogueDetails : [];
   const positionedNames = new Set(
@@ -334,7 +337,7 @@ function buildFitSystem(duration) {
 6. 如果片段带 shots，按一条视频内部切镜判断；切镜本身不增加容量，真正看的是台词句数、动作因果数和情绪变化数。
 7. 需要 3 个以上节拍、3 句以上对白、复杂动作因果、多个连续事件时，fits=false，estimatedSeconds 给出合理估计。
 8. 传送门、角色入场、道具变化等事件优先作为一个完整事件整体判断；切镜本身不增加容量，不要因为一个事件切了多个机位就拆成很多段。
-8. 逻辑检查：人物相对朝向、接触关系、视线目标必须自洽。不能“面对面”又“看背影”，不能结尾姿势/朝向与开头不同却没有过渡动作，不能侧身对着镜头说话而说话对象在身后。发现问题时 fits=false，reason 写清具体逻辑问题。
+9. 逻辑检查：人物相对朝向、接触关系、视线目标必须自洽。不能“面对面”又“看背影”，不能结尾姿势/朝向与开头不同却没有过渡动作，不能侧身对着镜头说话而说话对象在身后。发现问题时 fits=false，reason 写清具体逻辑问题。
 
 只输出 JSON：
 {
@@ -411,7 +414,7 @@ ${dialogueLines.length ? dialogueLines.map((line) => `- ${line}`).join("\n") : "
 
 async function checkFit({ segment, settings, demoMode, duration, signal }) {
   if (demoMode) return demoFitCheck(segment, duration);
-  const raw = await chatJson({
+  const raw = await chatJsonLogic({
     system: buildFitSystem(Number(segment.durationSeconds || duration || 10)),
     user: buildFitUser({ segment, duration }),
     settings,

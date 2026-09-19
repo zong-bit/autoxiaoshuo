@@ -5,9 +5,17 @@
 const STORAGE_KEY = "serverBaseUrl";
 const ADMIN_KEY = "adminKey";
 
+// 用户常省略协议头直接填 "100.126.7.11:8787"——不补 http:// 会被 WebView 当相对路径，
+// fetch 打到 tauri://localhost 永远连不上且无报错（启动屏卡死根因）。
+function normalizeBase(raw) {
+  let v = String(raw || "").trim().replace(/\/+$/, "");
+  if (v && !/^https?:\/\//i.test(v)) v = `http://${v}`;
+  return v;
+}
+
 export function getServerBase() {
   try {
-    const saved = (localStorage.getItem(STORAGE_KEY) || "").trim().replace(/\/+$/, "");
+    const saved = normalizeBase(localStorage.getItem(STORAGE_KEY) || "");
     if (saved) return saved;
   } catch {
     // 忽略
@@ -21,7 +29,7 @@ export function getServerBase() {
 }
 
 export function setServerBase(value) {
-  const v = String(value || "").trim().replace(/\/+$/, "");
+  const v = normalizeBase(value);
   try {
     if (v) localStorage.setItem(STORAGE_KEY, v);
     else localStorage.removeItem(STORAGE_KEY);

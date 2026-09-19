@@ -1,0 +1,43 @@
+name: xiaoshuo_client
+description: "Auto小书 H3 剧情工作台 — Flutter 桌面客户端"
+publish_to: 'none'
+version: 0.5.0+1
+
+environment:
+  sdk: ^3.13.2
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  # 后端通信
+  http: ^1.2.2
+  # 本地偏好（面板尺寸、主题、服务器地址、管理密钥）
+  shared_preferences: ^2.3.2
+  # 视频播放（libmpv 内核，原生 Windows，支持 HTTP 流与本地文件）
+  media_kit: ^1.1.10
+  media_kit_video: ^1.2.5
+  media_kit_libs_windows_video: ^1.0.10
+  # 文件选择（导入 txt、上传参考图）
+  file_picker: ^8.1.2
+  # 打开系统浏览器/文件夹
+  url_launcher: ^6.3.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    # 动作库（由 scripts/export-pose-library.mjs 从 Quaternius 动作库导出）：
+    # 45 个动作 × 23 根骨头的关键帧，供 3D 预演面板自绘胶囊人形使用
+    - assets/pose_library.json
+    # 人形底模网格（开源 Mixamo Xbot，由 scripts/build-xbot.mjs 从 three.js 官方示例库的
+    # Xbot.glb 转出）：顶点 + 每顶点所属骨骼 + 静止偏移 + 骨骼树，用同一套动作库驱动
+    - assets/models/xbot_rig.json
+    # 道具底模（开源 Quaternius CC0 素材包，由 scripts/build-props.mjs 从
+    # github.com/trebeljahr/quaternius-showcase 的 glb 转出）：三角形 + 基色 + 原始包围盒。
+    # 场景卡里的道具名匹配到哪件就用哪件，匹配不到退回 previz_props.dart 的部件拼装。
+    - assets/models/props.json

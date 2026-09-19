@@ -124,8 +124,9 @@ export async function runTrellisScene(imagePath, options = {}) {
   return { objPath, glbPath, stdout: stdout.slice(-3000), kind: "scene" };
 }
 
-// 场景白膜（带缓存，主流程用）：同一张场景图只重建一次，产物按图名落盘复用。
-// 返回可直接挂到白膜确认门的 whiteMembrane 数据（glbUrl 优先，objUrl 兜底显示）。
+// 场景白膜（带缓存）：同一张场景图只重建一次，产物按图名落盘复用。
+// 返回 { glbUrl, objUrl, meta }，供 TRELLIS 资产面板/资产集归档查看。
+// （位置图链路曾用它重建"白膜摆位图"，该用法已按 docs/开发调研报告_2026-09-08.md 整体摘除）
 export async function ensureTrellisScene(imagePath, options = {}) {
   if (!imagePath) throw new Error("缺少 imagePath");
   await fs.access(imagePath);
@@ -222,8 +223,8 @@ export async function runTrellisCharacter(input, options = {}) {
   return { objPath, glbPath, views, stdout: stdout.slice(-3000), splitLog, kind: "character" };
 }
 
-// 人物白膜（带缓存，白膜确认门用）：同一张角色表只重建一次，产物按角色名落盘复用。
-// 返回 { glbUrl, heightMeters, cached, meta }，供确认卡直接加载替换胶囊人偶。
+// 人物白膜（带缓存）：同一张角色表只重建一次，产物按角色名落盘复用。
+// 返回 { glbUrl, heightMeters, cached, meta }，供 TRELLIS 资产面板查看。
 export async function ensureTrellisCharacter(roleSheetPath, options = {}) {
   if (!roleSheetPath) throw new Error("缺少 roleSheetPath");
   await fs.access(roleSheetPath);
@@ -401,8 +402,7 @@ export async function listTrellisModels() {
 }
 
 // ---- 图库图片 ↔ TRELLIS 3D 资产关联（参考图卡片 3D 标记用）----
-// 缓存键规则与生成路径一致：角色＝图库 label（人物名，jobs 按名匹配参考图），
-// 场景＝上传文件名 stem（generateSceneWhiteMembrane 用 filename 无后缀作 name）。
+// 缓存键规则与生成路径一致：角色＝图库 label（人物名），场景＝上传文件名 stem（无后缀）。
 
 export function trellisAssetBase(image) {
   if (!image) return null;

@@ -192,6 +192,7 @@ export default function BlockingEditor({ image, images, onClose, onRefresh }) {
           return { ...item, x: screen.x, y: screen.y };
         }),
       };
+      // 后端立即返回（合成转后台跑），这里只等提交确认，不再阻塞到 10-30 分钟
       await api.reblockImage(image.id, payload);
       if (onRefresh) await onRefresh();
       onClose();
@@ -689,6 +690,15 @@ export default function BlockingEditor({ image, images, onClose, onRefresh }) {
                           : "默认尺寸"}{" "}
                         · 平面 {anchor.floorX}%,{anchor.floorY}%
                       </span>
+                      <button
+                        className="icon-button blocking-anchor-delete"
+                        title="删除该参照物（视觉模型误检、图中实际没有的物件删掉后不再参与合成与校验）"
+                        onClick={() =>
+                          setAnchors((prev) => prev.filter((_, i) => i !== index))
+                        }
+                      >
+                        <X size={13} />
+                      </button>
                     </div>
                     <div className="blocking-slider-row">
                       <span className="blocking-slider-label">朝向</span>
@@ -714,14 +724,16 @@ export default function BlockingEditor({ image, images, onClose, onRefresh }) {
         {error && <div className="blocking-error">{error}</div>}
         <div className="blocking-foot">
           <span className="blocking-foot-note">
-            {busy ? "正在按新布局重新合成位置图：双轨并行（图片编辑+H3抽帧）+视觉校验，约 10-30 分钟，进度可在任务日志查看，请勿关闭…" : "保存后按新站位重新合成位置图并替换原图"}
+            {busy
+              ? "正在提交新布局…"
+              : "保存后在后台按新站位重新合成位置图（约 10-30 分钟），可直接关闭本窗口，进度看任务日志，合完自动回到确认弹窗"}
           </span>
           <button className="btn ghost" onClick={onClose} disabled={busy}>
             取消
           </button>
           <button className="btn primary" onClick={save} disabled={busy}>
             {busy ? <Loader2 size={15} className="spin" /> : null}
-            {busy ? "重新合成中…" : "保存并重新合成"}
+            {busy ? "提交中…" : "保存并重新合成"}
           </button>
         </div>
       </div>

@@ -17,9 +17,22 @@ const KIND_OPTIONS = [
   { value: "other", label: "其他" },
 ];
 
+// 资产分类 Tab：按 kind 过滤（blocking 归入位置图，relationAnchor/lastFrame 归入其他）
+const KIND_TABS = [
+  { value: "all", label: "全部", match: () => true },
+  { value: "character", label: "角色", match: (kind) => kind === "character" },
+  { value: "scene", label: "场景", match: (kind) => kind === "scene" },
+  { value: "position", label: "位置图", match: (kind) => kind === "position" || kind === "blocking" },
+  { value: "other", label: "其他", match: (kind) => !["character", "scene", "position", "blocking"].includes(kind) },
+];
+
+// 白膜/TRELLIS/3D 摆位相关 UI 入口总开关（与 App.jsx 一致，默认隐藏）
+const SHOW_TRELLIS_UI = false;
+
 export default function ReferencePanel({ images, uploading, onUpload, onUpdate, onDelete, onRefresh }) {
   const inputRef = useRef(null);
   const [dragging, setDragging] = useState(false);
+  const [kindTab, setKindTab] = useState(() => localStorage.getItem("ref-panel-kind-tab") || "all");
   const [previewImage, setPreviewImage] = useState(null);
   const [editingLayout, setEditingLayout] = useState(null);
   // 3D 资产关联（imageId → {key, kind, glbUrl, meta}）：卡片 3D 标记的来源
@@ -35,6 +48,9 @@ export default function ReferencePanel({ images, uploading, onUpload, onUpdate, 
   const [newSetName, setNewSetName] = useState("");
   const [setBusy, setSetBusy] = useState("");
   const [setMsg, setSetMsg] = useState("");
+
+  const activeTab = KIND_TABS.find((tab) => tab.value === kindTab) || KIND_TABS[0];
+  const visibleImages = images.filter((image) => activeTab.match(image.kind));
 
   const refreshAssets = async () => {
     try {
@@ -195,6 +211,29 @@ export default function ReferencePanel({ images, uploading, onUpload, onUpdate, 
           <span>上传数量不限，生成视频时再由模型选择实际参考图，最多 9 张</span>
         </div>
 
+        <div className="ref-kind-tabs mode-toggle" role="tablist">
+          {KIND_TABS.map((tab) => {
+            const count = images.filter((image) => tab.match(image.kind)).length;
+            return (
+              <button
+                key={tab.value}
+                type="button"
+                className={`mode-toggle-btn${kindTab === tab.value ? " active" : ""}`}
+                onClick={() => {
+                  setKindTab(tab.value);
+                  try {
+                    localStorage.setItem("ref-panel-kind-tab", tab.value);
+                  } catch {
+                    // ignore
+                  }
+                }}
+              >
+                {tab.label} {count}
+              </button>
+            );
+          })}
+        </div>
+
         <div className="asset-set-bar">
           <span className="asset-set-title">
             <Layers size={13} />
@@ -288,7 +327,10 @@ export default function ReferencePanel({ images, uploading, onUpload, onUpdate, 
           {images.length === 0 && (
             <div className="empty-state">还没有参考图。第一张图会被模型作为默认视觉参考。</div>
           )}
-          {images.map((image) => {
+          {images.length > 0 && visibleImages.length === 0 && (
+            <div className="empty-state">当前分类下没有图片。</div>
+          )}
+          {visibleImages.map((image) => {
             const annotatedImage = image.blockingAnnotatedImageId
               ? images.find((item) => item.id === image.blockingAnnotatedImageId)
               : null;
@@ -300,7 +342,7 @@ export default function ReferencePanel({ images, uploading, onUpload, onUpdate, 
                 onClick={() => setPreviewImage(image)}
               >
                 <img src={mediaUrl(image.url)} alt={image.label || "参考图"} />
-                {assets[image.id] && (
+                {SHOW_TRELLIS_UI && assets[image.id] && (
                   <span
                     className="ref-thumb-3d"
                     title={`已有 3D 资产（${assets[image.id].kind === "character" ? "人物白膜" : "场景白膜"}），点击查看 / 删除`}
@@ -350,7 +392,7 @@ export default function ReferencePanel({ images, uploading, onUpload, onUpdate, 
                 {image.kind === "position" && (
                   <>
                     <span className="kind-note">人物位置关系图：开场段自动作为参考图传入，交代人物站位与空间布局</span>
-                    {image.blockingLayout && (
+                    {SHOW_TRELLIS_UI && image.blockingLayout && (
                       <button
                         className="btn compact ghost blocking-edit-btn"
                         title="3D 白膜编辑器：立体小人拖拽调整站位/朝向/姿势，保存后自动重新合成位置图"

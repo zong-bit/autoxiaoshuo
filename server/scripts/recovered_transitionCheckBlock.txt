@@ -1,0 +1,11 @@
+function transitionCheckBlock(job, segment) {
+  const transitions = job?.registries?.transitionRegistry?.transitions;
+  if (!Array.isArray(transitions) || !transitions.length) return "";
+  const idx = (job.segments || []).findIndex((s) => s && s.id === segment?.id);
+  if (idx < 0) return "";
+  const entry = transitions.find((t) => Number(t.segmentIndex) === idx);
+  if (!entry || !entry.description) return "";
+  return `
+
+【本段转场设计】本段从上一场景「${entry.fromScene}」换入新场景「${entry.toScene}」，段首须按此转场执行：手法=「${entry.technique}」；衔接设计=「${entry.description}」。请按规则14判定段首转场是否落地（只看衔接，不据此判尾帧）。`;
+}

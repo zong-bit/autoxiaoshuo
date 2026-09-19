@@ -12,6 +12,7 @@ tmp/
 Blender/
 src-tauri/target/
 .trae/
+flutter_sdk/
 
 # 调试临时脚本与产物
 __*.html
@@ -28,4 +29,16 @@ scripts/_em_out.txt
 scripts/_props_out.txt
 scripts/_r2_out.txt
 scripts/wmmv_scene*
+
+# 客户端构建产物与依赖缓存（体积大：client_flutter 未跟踪部分曾达 1.3GB，绝不能整目录入库）
+client_flutter/build/
+client_flutter/.dart_tool/
+client_flutter/installer_output/
+.pub_cache/
+
+# 巡检/调试临时产物（巡检任务会生成 _patrol_*.json；根目录零散手写脚本）
+_patrol_*.json
+autoxiaoshuo_jobs_dump.json
+autoxiaoshuodata
+tmp_jobcheck.cjs
 

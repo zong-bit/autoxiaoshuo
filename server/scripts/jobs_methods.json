@@ -1,0 +1,422 @@
+[
+ {
+  "name": "schedulePersist",
+  "start": 1552,
+  "end": 1560,
+  "lines": 9
+ },
+ {
+  "name": "persistJob",
+  "start": 1561,
+  "end": 1579,
+  "lines": 19
+ },
+ {
+  "name": "loadPersisted",
+  "start": 1580,
+  "end": 1651,
+  "lines": 72
+ },
+ {
+  "name": "createJob",
+  "start": 1652,
+  "end": 1731,
+  "lines": 80
+ },
+ {
+  "name": "createHqJob",
+  "start": 1732,
+  "end": 1817,
+  "lines": 86
+ },
+ {
+  "name": "get",
+  "start": 1818,
+  "end": 1823,
+  "lines": 6
+ },
+ {
+  "name": "getRegistries",
+  "start": 1824,
+  "end": 1831,
+  "lines": 8
+ },
+ {
+  "name": "getRegistry",
+  "start": 1832,
+  "end": 1841,
+  "lines": 10
+ },
+ {
+  "name": "setRegistry",
+  "start": 1842,
+  "end": 1850,
+  "lines": 9
+ },
+ {
+  "name": "_runAgentStage",
+  "start": 1851,
+  "end": 1867,
+  "lines": 17
+ },
+ {
+  "name": "list",
+  "start": 1868,
+  "end": 1873,
+  "lines": 6
+ },
+ {
+  "name": "deleteJob",
+  "start": 1874,
+  "end": 1913,
+  "lines": 40
+ },
+ {
+  "name": "cancel",
+  "start": 1914,
+  "end": 1963,
+  "lines": 50
+ },
+ {
+  "name": "awaitPositionConfirm",
+  "start": 1964,
+  "end": 2022,
+  "lines": 59
+ },
+ {
+  "name": "attachOpeningGateDecision",
+  "start": 2023,
+  "end": 2041,
+  "lines": 19
+ },
+ {
+  "name": "attachChainGateDecision",
+  "start": 2042,
+  "end": 2057,
+  "lines": 16
+ },
+ {
+  "name": "resolvePositionConfirm",
+  "start": 2058,
+  "end": 2113,
+  "lines": 56
+ },
+ {
+  "name": "generateSceneWhiteMembrane",
+  "start": 2114,
+  "end": 2156,
+  "lines": 43
+ },
+ {
+  "name": "generateCharacterWhiteMembranes",
+  "start": 2157,
+  "end": 2214,
+  "lines": 58
+ },
+ {
+  "name": "createWhiteMembraneGate",
+  "start": 2215,
+  "end": 2266,
+  "lines": 52
+ },
+ {
+  "name": "awaitWhiteMembraneConfirm",
+  "start": 2267,
+  "end": 2285,
+  "lines": 19
+ },
+ {
+  "name": "resolveWhiteMembraneConfirm",
+  "start": 2286,
+  "end": 2355,
+  "lines": 70
+ },
+ {
+  "name": "whiteMembraneGatePromise",
+  "start": 2356,
+  "end": 2360,
+  "lines": 5
+ },
+ {
+  "name": "findPositionConfirmJob",
+  "start": 2361,
+  "end": 2373,
+  "lines": 13
+ },
+ {
+  "name": "refreshPositionConfirmContext",
+  "start": 2374,
+  "end": 2401,
+  "lines": 28
+ },
+ {
+  "name": "synthesizePositionViaDraft",
+  "start": 2402,
+  "end": 2697,
+  "lines": 296
+ },
+ {
+  "name": "runPositionPipeline",
+  "start": 2698,
+  "end": 2788,
+  "lines": 91
+ },
+ {
+  "name": "addEvent",
+  "start": 2789,
+  "end": 2808,
+  "lines": 20
+ },
+ {
+  "name": "emitEphemeral",
+  "start": 2809,
+  "end": 2821,
+  "lines": 13
+ },
+ {
+  "name": "agentStopForUnsolved",
+  "start": 2822,
+  "end": 2831,
+  "lines": 10
+ },
+ {
+  "name": "publicJob",
+  "start": 2832,
+  "end": 2860,
+  "lines": 29
+ },
+ {
+  "name": "subscribe",
+  "start": 2861,
+  "end": 2882,
+  "lines": 22
+ },
+ {
+  "name": "run",
+  "start": 2883,
+  "end": 2896,
+  "lines": 14
+ },
+ {
+  "name": "runNow",
+  "start": 2897,
+  "end": 4501,
+  "lines": 1605
+ },
+ {
+  "name": "finalizeJob",
+  "start": 4502,
+  "end": 4529,
+  "lines": 28
+ },
+ {
+  "name": "markReplayCameraEligible",
+  "start": 4530,
+  "end": 4547,
+  "lines": 18
+ },
+ {
+  "name": "runHqReplay",
+  "start": 4548,
+  "end": 4746,
+  "lines": 199
+ },
+ {
+  "name": "resolveRenderWorkers",
+  "start": 4747,
+  "end": 4830,
+  "lines": 84
+ },
+ {
+  "name": "resolveValidationWorker",
+  "start": 4831,
+  "end": 4860,
+  "lines": 30
+ },
+ {
+  "name": "segmentPublic",
+  "start": 4861,
+  "end": 4894,
+  "lines": 34
+ },
+ {
+  "name": "resolveJobCast",
+  "start": 4895,
+  "end": 4919,
+  "lines": 25
+ },
+ {
+  "name": "buildPropsFromSegments",
+  "start": 4920,
+  "end": 4943,
+  "lines": 24
+ },
+ {
+  "name": "staleCharacterImageIds",
+  "start": 4944,
+  "end": 4959,
+  "lines": 16
+ },
+ {
+  "name": "generateAssetFor",
+  "start": 4960,
+  "end": 5018,
+  "lines": 59
+ },
+ {
+  "name": "missingAssetsFor",
+  "start": 5019,
+  "end": 5094,
+  "lines": 76
+ },
+ {
+  "name": "generateAssetAsync",
+  "start": 5095,
+  "end": 5117,
+  "lines": 23
+ },
+ {
+  "name": "ensureMissingAssets",
+  "start": 5118,
+  "end": 5247,
+  "lines": 130
+ },
+ {
+  "name": "composeScenePrompt",
+  "start": 5248,
+  "end": 5282,
+  "lines": 35
+ },
+ {
+  "name": "ensureChainSceneImages",
+  "start": 5283,
+  "end": 5358,
+  "lines": 76
+ },
+ {
+  "name": "syncPositionConfirmFlagsFromLibrary",
+  "start": 5359,
+  "end": 5372,
+  "lines": 14
+ },
+ {
+  "name": "ensureChainPositionImages",
+  "start": 5373,
+  "end": 5802,
+  "lines": 430
+ },
+ {
+  "name": "findSegmentIndexByScene",
+  "start": 5803,
+  "end": 5814,
+  "lines": 12
+ },
+ {
+  "name": "auditLayoutVsScene",
+  "start": 5815,
+  "end": 5906,
+  "lines": 92
+ },
+ {
+  "name": "synthesizeChainPositionImage",
+  "start": 5907,
+  "end": 6059,
+  "lines": 153
+ },
+ {
+  "name": "buildOpeningFramePlan",
+  "start": 6060,
+  "end": 6088,
+  "lines": 29
+ },
+ {
+  "name": "ensureOpeningFrame",
+  "start": 6089,
+  "end": 6640,
+  "lines": 552
+ },
+ {
+  "name": "segmentStory",
+  "start": 6641,
+  "end": 6919,
+  "lines": 279
+ },
+ {
+  "name": "repairSegmentCoverage",
+  "start": 6920,
+  "end": 6994,
+  "lines": 75
+ },
+ {
+  "name": "makeFillSegment",
+  "start": 6995,
+  "end": 7030,
+  "lines": 36
+ },
+ {
+  "name": "attributeStandaloneSegments",
+  "start": 7031,
+  "end": 7058,
+  "lines": 28
+ },
+ {
+  "name": "reattributeDialogues",
+  "start": 7059,
+  "end": 7092,
+  "lines": 34
+ },
+ {
+  "name": "attributeDialogues",
+  "start": 7093,
+  "end": 7292,
+  "lines": 200
+ },
+ {
+  "name": "enrichSegments",
+  "start": 7293,
+  "end": 7522,
+  "lines": 230
+ },
+ {
+  "name": "generateScenePrompt",
+  "start": 7523,
+  "end": 8382,
+  "lines": 860
+ },
+ {
+  "name": "runSegment",
+  "start": 8383,
+  "end": 8398,
+  "lines": 16
+ },
+ {
+  "name": "adaptWorkflowForWorker",
+  "start": 8399,
+  "end": 8441,
+  "lines": 43
+ },
+ {
+  "name": "refreshPositionLayoutFromImage",
+  "start": 8442,
+  "end": 8500,
+  "lines": 59
+ },
+ {
+  "name": "validateCameraPreviewLayout",
+  "start": 8501,
+  "end": 8533,
+  "lines": 33
+ },
+ {
+  "name": "runSegmentInner",
+  "start": 8534,
+  "end": 9050,
+  "lines": 517
+ },
+ {
+  "name": "resultPublic",
+  "start": 9051,
+  "end": 9067,
+  "lines": 17
+ }
+]

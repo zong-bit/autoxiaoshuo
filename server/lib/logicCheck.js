@@ -65,6 +65,13 @@ function normalizeShots(rawShots, primaryCamera, startTime, endTime) {
       action: String(shot.action || shot.storyText || ""),
       dialogue: cleanDialogueText(shot.dialogue),
       performance: String(shot.performance || ""),
+      // 与 job/segmentation.js 的 normalizeShots 保持同一套字段：这里是"逻辑/机位修复"回写
+      // shots 的入口，少接一列就会在修复那一步把 A13 新出的焦段/光线/纵深/运镜理由悄悄抹掉。
+      lens: String(shot.lens || ""),
+      spaceType: String(shot.spaceType || ""),
+      lighting: String(shot.lighting || ""),
+      depthLayers: String(shot.depthLayers || ""),
+      paceReason: String(shot.paceReason || ""),
     }));
   }
   return [];
@@ -91,6 +98,7 @@ function describeShots(shots) {
     .map(
       (shot) =>
         `- [${shot.index}] ${shot.camera || "主视角"}${shot.cameraDesc ? `：${shot.cameraDesc}` : ""}` +
+        `${shot.lens ? `（${shot.lens}）` : ""}${shot.spaceType ? `〔空间 ${shot.spaceType}〕` : ""}` +
         `${shot.startTime ? `，${shot.startTime}` : ""}${shot.endTime ? `—${shot.endTime}` : ""}` +
         `${shot.action ? `；动作：${shot.action}` : ""}` +
         `${shot.dialogue ? `；台词：${shot.dialogue}` : ""}` +
@@ -196,7 +204,7 @@ function buildDetectionSystem() {
 4. 台词只能来自剧情原文，原文没有对白时不得编造台词；台词分类要正确，导演指令、机位切换说明、表演提示不能算台词。
 5. 已有参考图的角色不得重新定义静态服装、发型、身材；剧情明确发生服装变化且有对应参考图时不算问题；动作带来的自然身体动态不算身材描写。
 6. 相邻片段连续性：上一段结尾状态必须延续到本段开头，本段结尾也要为下一段开头留出行接，没有过渡动作时不能突然改变站位或姿势。
-7. 机位检测：不依赖原文里的机位标注，以原文内容需要展示什么为基准。单个片段内默认一镜到底，最多 2—3 个机位切点；只有引入新主体、说话权变化、视线目标变化、空间变化或时间信息变化时才切镜。连续多个 shot 都在拍同一内容、同一人物或同一空间时，判定为不必要切换。机位视角与内容必须自洽，要拍“女二正面”就不能从后背/过肩位置宣称拍正面。现有机位集合拍不到剧情需要的内容时，判定为机位不足，并在 issues 里给出新增机位建议，必须写清新机位在场景中的位置、方向、景别和用途。
+7. 机位检测：不依赖原文里的机位标注，以原文内容需要展示什么为基准。切换看**表现目的**不看数量：通常单个片段内约 2—3 个机位切点，但这只是通常经验、只作参考——**超长镜头、一镜到底都是正当的电影手法**，镜头少、镜头长都不算问题；只有引入新主体、说话权变化、视线目标变化、空间变化或时间信息变化时才切镜。连续多个 shot 拍同一内容、同一人物或同一空间时，**只要有明确调度目的（固定机位持续观察、超长镜头、一镜到底、纯表演段落）就不算问题**，只有既没有表现目的、也没换内容也没换角度的纯粹复制式切镜才要报。机位视角与内容必须自洽，要拍“女二正面”就不能从后背/过肩位置宣称拍正面。现有机位集合拍不到剧情需要的内容时，判定为机位不足，并在 issues 里给出新增机位建议，必须写清新机位在场景中的位置、方向、景别和用途。
 只输出 JSON：{ "ok": true, "issues": "没有问题，或列出最关键的 1—5 条问题，每条控制在 80 字以内；不要输出详细分析" }`;
 }
 
@@ -256,7 +264,7 @@ function buildRepairSystem() {
 3. 人物站位、朝向、接触关系、视线目标必须自洽；结尾状态有变化时，尾帧预描写必须包含人物相对朝向与接触关系；结尾与开头状态一致的段落，尾帧预描写写「状态延续：与开头一致，镜头停在XX景别」即可，不算问题。
 4. 已有参考图的角色不要重新定义静态服装、发型、身材；动作带来的自然身体动态不算身材描写。
 5. dialogueLines 只保留真正的台词。
-6. 机位检测问题：不必要切换就合并或删除多余镜头；镜头不足就新增 shot，新增镜头必须写清机位相对场景的位置、镜头看向哪里、景别、运动方式和它承载的内容。如果现有机位集合拍不到需要的内容，可以定义并使用新机位，并把新机位写进 cameraPositionAdditions。
+6. 机位检测问题：只合并/删除**没有表现目的**的复制式镜头（有调度目的的重复——固定机位持续观察、超长镜头、一镜到底、纯表演段落——一律保留）；镜头不足就新增 shot，新增镜头必须写清机位相对场景的位置、镜头看向哪里、景别、运动方式和它承载的内容。如果现有机位集合拍不到需要的内容，可以定义并使用新机位，并把新机位写进 cameraPositionAdditions。
 只输出 JSON：
 {
   "primaryCamera": "",
@@ -397,12 +405,25 @@ function mergeRepairResult(segment, raw) {
   if (raw.cameraDesc) next.cameraDesc = String(raw.cameraDesc);
   if (Array.isArray(raw.shots)) {
     if (raw.shots.length) {
+      const previous = Array.isArray(segment.shots) ? segment.shots : [];
       next.shots = normalizeShots(
         raw.shots,
         raw.primaryCamera || segment.primaryCamera || segment.camera,
         segment.startTime,
         segment.endTime,
-      );
+      ).map((shot, index) => {
+        const before = previous[index] || {};
+        // 修复轮的任务是"只修正有问题的字段"，它回写的 shots 里通常不带 A13 新出的几列；
+        // 不按镜序补回来，一次逻辑/机位修复就会把焦段、空间类型、光线、纵深、运镜理由整段抹掉。
+        return {
+          ...shot,
+          lens: shot.lens || String(before.lens || ""),
+          spaceType: shot.spaceType || String(before.spaceType || ""),
+          lighting: shot.lighting || String(before.lighting || ""),
+          depthLayers: shot.depthLayers || String(before.depthLayers || ""),
+          paceReason: shot.paceReason || String(before.paceReason || ""),
+        };
+      });
     }
   }
   if (Array.isArray(raw.characterPositions)) {
@@ -607,7 +628,9 @@ export async function checkSegmentsLogic({
         : true;
 
   if (!sequential) {
-    const concurrency = Math.max(1, Math.min(2, Number(settings.llm?.maxConcurrency) || 4));
+    // 上限跟随全局 LLM 并发（settings.llm.maxConcurrency，用户定稿 2026-09-15 取 3）：
+    // 此前这里硬写 Math.min(2, …)，即使全局放到 3，逻辑检查也永远只跑 2 条，白留一条车道。
+    const concurrency = Math.max(1, Math.min(3, Number(settings.llm?.maxConcurrency) || 4));
     const results = await mapWithConcurrency(segments, concurrency, (segment, index) =>
       processSegment(segment, index, segments, settings, cleanNotes, images),
     );
@@ -645,16 +668,21 @@ export async function checkSegmentsLogic({
   };
 }
 
+// 机位检查员的第 1 条按用户 2026-09-15 的口径写：判据是**表现目的/调度动机**，不是"机位必须不一样"，
+// 也不是镜头数。定稿原文：「镜头切不切要看表现目的，而不是方式……15 秒是 3—5 个镜头，给模型一定实际
+// 发挥的空间，甚至在实际电影的运镜逻辑里面还有超长镜头或者一镜到底……规则是死的，但那也只是一种参考而已」。
+// 检查员只该判"没有表现目的的复制式重复"：不能因为连续多镜沿用同一机位、镜头数少或镜头很长就报问题——
+// 那样只会把模型逼向无动机的乱切，反而不如沿用。数字一律写成"通常…但这只是参考"。
 function buildCameraSystem() {
   return `你是 MiniMax H3 机位检查员。检查分段导演细化中的机位时间线（shots）是否满足机位规则。
 规则：
 0. 不要依据原文正文里的“A机/B机/D机切…”等机位/镜头标注来判定机位是否合理；这些标注只是剧本写作格式。必须以原文实际要表达的内容为基础考量：谁在做什么、谁看向谁、空间如何变化、需要给哪个反应，再由内容反推机位是否够用、是否自洽。全局说明里主动写的机位布局仍可参考。
 0.5 机位描述完整性：实际通常没有全局机位布局可依赖，每个 shot 的 cameraDesc 必须自包含写清四项——机位相对场景和人物的位置、镜头看向哪里（对准哪个人物/部位/区域）、景别、运动方式（固定、推近、拉远、横移、跟拍、环绕、摇镜、俯仰，没有运动写“固定镜头”）。缺“看向哪里”或“运动方式”任一项，判定为描述不完整。
-1. 必要切换：单个片段内默认一镜到底，最多 3 个机位切点。只有引入新主体、说话权变化、视线目标变化、空间变化或时间信息变化时才允许切镜；连续多个 shot 都在展示同一内容、同一人物或同一空间时，判定为不必要切换，应合并或删除多余镜头。同一场景有多个机位时，不要在 shots 里连续使用同一个机位，除非导演明确要求固定机位。
+1. 必要切换看表现目的，不看数量：通常单个片段内约 2—3 个机位切点，但这只是通常经验、只作参考——**超长镜头、一镜到底都是正当的电影手法**，镜头少、镜头长都不算问题；只有引入新主体、说话权变化、视线目标变化、空间变化或时间信息变化时才切镜。连续多个 shot 展示同一内容、同一人物或同一空间时，**只要有明确调度目的（固定机位持续观察、超长镜头、一镜到底、纯表演段落）就不算问题**，不得要求合并或删除。同一场景有多个机位时，连续多镜沿用同一个机位同样不算问题：只要有切镜动机（引入新主体、说话权变化、视线目标变化、人物距离改变、道具状态改变、动作产生结果），长段对话来回切同一对机位、固定机位持续观察一个空间都是正当调度；只有既没有表现目的、也没换内容也没换角度、纯粹复制上一镜的重复才判定为问题。
 2. 机位与内容自洽：必须依据全局说明中的机位定义，判断每个 shot 的机位位置、镜头方向和景别是否能拍到该镜头要展示的内容。例如要展示“女二正面”，机位必须面向女二；不能从后背/过肩位置宣称拍正面。要展示“女一表情”，机位必须能拍到女一的脸。人物朝向相对当前机位必须自洽：同一个姿势在不同机位下可以是面向或背对镜头，但机位方向与人物朝向必须匹配。逆骑乘位从正面机位看，男一在女一身后面朝镜头方向、通常被女一遮挡；不能把男一写成背对镜头，也不能因为男一不可见而判错误。
 3. 台词/表演归属：说话人必须能被当前机位拍到；镜头切给说话人时，机位必须面向说话人的正面或合理角度。
-4. 镜头不足：如果剧情内容需要同时/先后展示多个主体、动作、反应（原文写“D机切女二”“C机切女一表情”只说明剧情需要给女二/女一反应，不代表必须沿用这个机位名），而当前 shots 没有覆盖这些视角，判定为需要增加机位/镜头。单个片段内最多 3 个 shot；新增 shot 必须写清机位相对场景的位置、镜头看向哪里、景别、运动方式和它承载的内容，不能凭空加无信息量的镜头。
-5. 机位布局不足/不合理：检查现有机位位置集合（A/B/C/D机等）能否覆盖本段要表达的内容。如果某个视角没有对应机位（例如要拍女二正面但现有机位都拍不到）、或现有机位位置与内容矛盾，判定为需要新增或调整机位位置，并在 issues 里写明“建议新增 X机：位置、看向哪里、景别、运动方式、用途”。单个片段内最多使用 3 个机位。
+4. 镜头不足：如果剧情内容需要同时/先后展示多个主体、动作、反应（原文写“D机切女二”“C机切女一表情”只说明剧情需要给女二/女一反应，不代表必须沿用这个机位名），而当前 shots 没有覆盖这些视角，判定为需要增加机位/镜头。通常单个片段内约 2—3 个 shot，但这只是通常经验、只作参考（超长镜头、一镜到底同样成立，不得因为镜头少就报问题）；新增 shot 必须写清机位相对场景的位置、镜头看向哪里、景别、运动方式和它承载的内容，不能凭空加无信息量的镜头。
+5. 机位布局不足/不合理：检查现有机位位置集合（A/B/C/D机等）能否覆盖本段要表达的内容。如果某个视角没有对应机位（例如要拍女二正面但现有机位都拍不到）、或现有机位位置与内容矛盾，判定为需要新增或调整机位位置，并在 issues 里写明“建议新增 X机：位置、看向哪里、景别、运动方式、用途”。机位数量同样只是通常经验、不作硬上限：一个片段用几个机位取决于表现目的，不得因为机位数多或沿用同一机位报问题。
 只输出 JSON：{ "ok": true, "issues": "没有问题，或列出最关键的 1—5 条问题，每条控制在 80 字以内；不要输出详细分析" }`;
 }
 
@@ -706,8 +734,8 @@ function buildCameraRepairSystem() {
   return `你是 MiniMax H3 机位修正员。根据机位检查发现的问题，修正当前分段的机位时间线和主视角机位。
 规则：
 0. 不沿用原文正文里的“A机/B机/D机切…”等机位标注；机位以原文内容实际要表达什么为依据重新设计。全局说明里主动写的机位布局仍可参考。
-1. 不必要切换：合并或删除多余镜头；单个片段默认一镜到底，最多 3 个 shot；保留能承载内容变化的必要镜头，不要为了少切而删掉承载新信息/新主体的必要镜头。
-2. 镜头不足：如果剧情原文或内容需要增加视角/机位，可以新增 shot；单个片段内最多 3 个 shot，新增镜头必须写清机位相对场景的位置、镜头看向哪里、景别、运动方式和它承载的内容。
+1. 不必要切换：只合并/删除**没有表现目的**的复制式镜头（既没换内容也没换角度、纯粹复制上一镜）。通常单个片段约 2—3 个 shot，但这只是通常经验、只作参考——**超长镜头、一镜到底同样成立**；有调度目的的重复（固定机位持续观察一个空间、长段对话来回切同一对机位、纯表演段落）保留原样，不得合并或删除。能承载内容变化的必要镜头一律保留，不要为了少切而删掉承载新信息/新主体的必要镜头。
+2. 镜头不足：如果剧情原文或内容需要增加视角/机位，可以新增 shot；镜头数没有硬上限（通常约 2—3 个，只作参考），新增镜头必须写清机位相对场景的位置、镜头看向哪里、景别、运动方式和它承载的内容。
 3. 机位与内容自洽：根据剧情内容和全局说明修正机位名称、位置、镜头看向哪里、景别和运动方式（固定/推近/跟拍等），确保每个 shot 能拍到它要展示的主体、朝向、表情、动作和对白；描述不完整的 shot 补全缺失项。
 4. 修改后 startTime/endTime 必须连续覆盖整段时长，不留缺口；不改变剧情、台词原文和人物关系。
 5. 如果某镜的机位与内容矛盾，优先修正机位或镜头描述，而不是改写剧情。
@@ -872,6 +900,9 @@ export async function checkSegmentsCameras({
   demoMode,
   images = [],
   segmentIds = [],
+  // 全片镜头语言（visualBible.cameraLanguage）：本函数作用域里没有 job，由调用方（/api/camera-check）
+  // 从任务上下文取出后传入。不传＝空串＝判定与改动前逐字一致（见 notes.js isFreeCameraMode 注释）。
+  cameraLanguage = "",
 }) {
   if (demoMode) return { segments, issues: [] };
   const cleanNotes = String(notes || "").trim();
@@ -888,7 +919,7 @@ export async function checkSegmentsCameras({
     }
     const manualExempt = segment.manualCameras === true;
     const noShots = !Array.isArray(segment.shots) || !segment.shots.length;
-    const freeCamera = isFreeCameraMode(segment.globalNotes || cleanNotes);
+    const freeCamera = isFreeCameraMode(segment.globalNotes || cleanNotes, cameraLanguage);
     if (freeCamera || manualExempt || noShots) {
       results.push({ segment, issue: null, processed: false });
       continue;

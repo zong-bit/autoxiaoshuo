@@ -1,0 +1,19 @@
+function characterImageStale(image, castByName) {
+  if (!image || image.kind !== "character") return false;
+  const snapshot = String(image.appearanceSnapshot || "");
+  if (!snapshot) return false;
+  const label = String(image.label || "").trim();
+  if (!label) return false;
+  let castInfo = castByName.get(label);
+  if (!castInfo) {
+    for (const alias of assetAliases(label)) {
+      if (castByName.has(alias)) {
+        castInfo = castByName.get(alias);
+        break;
+      }
+    }
+  }
+  const current = String(castInfo?.appearance || "");
+  if (!current) return false;
+  return normalizeAppearance(snapshot) !== normalizeAppearance(current);
+}

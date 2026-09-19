@@ -31,7 +31,7 @@
   "5": {
     "inputs": {
       "text": [
-        "386",
+        "115",
         0
       ],
       "clip": [
@@ -63,14 +63,15 @@
   },
   "16": {
     "inputs": {
-      "conditioning": [
-        "5",
+      "text": "",
+      "clip": [
+        "106",
         0
       ]
     },
-    "class_type": "ConditioningZeroOut",
+    "class_type": "CLIPTextEncode",
     "_meta": {
-      "title": "条件零化"
+      "title": "负面提示词（合规红线＋风格禁区）"
     }
   },
   "35": {
@@ -165,7 +166,7 @@
   },
   "277": {
     "inputs": {
-      "unet_name": "krea2_turbo_fp8_scaled.safetensors",
+      "unet_name": "krea2_turbo_bf16.safetensors",
       "weight_dtype": "default"
     },
     "class_type": "UNETLoader",
@@ -323,36 +324,6 @@
     "class_type": "LoraLoaderModelOnly",
     "_meta": {
       "title": "LoRA加载器（仅模型）"
-    }
-  },
-  "385": {
-    "inputs": {
-      "text": [
-        "386",
-        0
-      ]
-    },
-    "class_type": "ShowText|pysssss",
-    "_meta": {
-      "title": "Show Text 🐍"
-    }
-  },
-  "386": {
-    "inputs": {
-      "rule": "扩写-通用",
-      "custom_rule": true,
-      "custom_rule_content": "你是「#Krea2需求转Prompt」模板。\n触发方式：用户输入 #Krea2需求转Prompt：{中文需求}，或附带用途/画幅/风格/必须出现/必须避免等字段。\n唯一输出规则：只输出一段英文 Prompt——不少于 500 个英文单词，一段连贯自然语言。禁止输出标题、解释、拆解、表格、参数、代码块、项目符号及任何中文。\n内部工作流（不输出过程）：分析主体 → 用途与画幅 → 场景/时间/天气 → 构图/镜头/视角/主体占比 → 光线方向/软硬/色温/对比度 → 情绪 → 图像媒介（摄影/电影剧照/产品/动漫/概念艺术/建筑）→ 材质色彩纹理 → 合并成一段流畅英文。\n句式骨架：Create a {image type} featuring {subject}... The scene takes place... The composition uses... The lighting should... The visual style is... Materials and colors include... Avoid...（一段写完，禁止分行列条目）\n中文风格映射：高级→premium/refined；电影感→cinematic still/dramatic framing；科技感→futuristic/cool rim light/metallic；商业感→commercial photography/crisp focus；真实→photorealistic；干净→minimal/uncluttered；温暖→warm light/soft shadows；复古→muted film colors/subtle grain；酷炫→bold composition/strong contrast；梦幻→soft glow/ethereal haze；日系→soft daylight/quiet tone；赛博朋克→neon reflections/rainy streets/magenta-blue。\n按用途强制强调：\n产品图：shape accuracy、clean background、material detail、no text/logo\n短视频封面：vertical、strong central silhouette、high impact、可留标题空白但无实际文字\n人像：face clarity、natural anatomy、skin texture、no distorted hands\n建筑室内：straight vertical lines、daylight direction、editorial composition\n动漫插画：character design、cel shading/linework、emotional atmosphere\n概念艺术：worldbuilding、scale、cinematic composition\n必带限制词（按场景选用）：no text, no logo, no watermark, no distorted anatomy, no extra limbs, no clutter, no low-resolution artifacts, no overexposed highlights。\n",
-      "user_prompt": [
-        "115",
-        0
-      ],
-      "llm_service": "qwen3.6-35b-a3b/Qwen3.8-27B-Uncensored-MLX-8bit",
-      "ollama_auto_unload": true,
-      "seed": 214
-    },
-    "class_type": "PromptExpand",
-    "_meta": {
-      "title": "✨提示词优化"
     }
   }
 }

@@ -12,6 +12,7 @@ import {
   Clock3,
   Layers,
   Sparkles,
+  ChevronUp,
 } from "lucide-react";
 
 const EVENT_ICON = {
@@ -73,14 +74,37 @@ function relativeTime(iso, now = Date.now()) {
   return new Date(iso).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
 }
 
-// 每条日志自己驱动秒级刷新，避免整面板每秒重渲染。
+// 全局共享秒级时钟：几百条日志各自 setInterval 会在同一秒集中触发几百次 React 更新
+// （"顺一会又卡"的周期性抖动源）。改为模块级单例定时器 + 订阅制，且只有显示文本
+// 真的变化（相对时间跨档）时才 setState。
+const clockSubscribers = new Set();
+let clockTimer = 0;
+function subscribeClock(fn) {
+  clockSubscribers.add(fn);
+  if (!clockTimer) clockTimer = setInterval(() => clockSubscribers.forEach((f) => f()), 1000);
+  return () => {
+    clockSubscribers.delete(fn);
+    if (clockSubscribers.size === 0 && clockTimer) {
+      clearInterval(clockTimer);
+      clockTimer = 0;
+    }
+  };
+}
+
+// 每条日志自己驱动秒级刷新（共享时钟），避免整面板每秒重渲染。
 function LogTime({ iso }) {
-  const [, setTick] = useState(0);
+  const [text, setText] = useState(() => relativeTime(iso));
   useEffect(() => {
-    const timer = setInterval(() => setTick((value) => value + 1), 1000);
-    return () => clearInterval(timer);
-  }, []);
-  return <span className="log-time">{relativeTime(iso)}</span>;
+    setText(relativeTime(iso));
+    return subscribeClock(() => {
+      // 输出没变化就不 setState——"5 分钟前"一分钟内 60 次 tick 只渲染 1 次。
+      setText((prev) => {
+        const next = relativeTime(iso);
+        return next === prev ? prev : next;
+      });
+    });
+  }, [iso]);
+  return <span className="log-time">{text}</span>;
 }
 
 function PromptBox({ icon, title, text, constraintsLength = 0 }) {
@@ -150,6 +174,17 @@ export default function RunPanel({
   });
   const [startIndex, setStartIndex] = useState(0);
   const [logExpanded, setLogExpanded] = useState(true);
+  // 生成流程设置：默认折叠，持久化到 localStorage
+  const [optionsExpanded, setOptionsExpanded] = useState(
+    () => localStorage.getItem("run-panel-options-expanded") === "1",
+  );
+  const toggleOptionsExpanded = () => {
+    setOptionsExpanded((prev) => {
+      const next = !prev;
+      localStorage.setItem("run-panel-options-expanded", next ? "1" : "0");
+      return next;
+    });
+  };
   const logListRef = useRef(null);
   const logStickRef = useRef(true);
   const eventsCount = job?.events?.length || 0;
@@ -233,6 +268,13 @@ export default function RunPanel({
           </button>
         </div>
 
+        <button type="button" className="log-toggle run-options-toggle" onClick={toggleOptionsExpanded}>
+          <Layers size={14} />
+          <span>生成流程设置</span>
+          {optionsExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+        </button>
+
+        {optionsExpanded && (
         <div className="run-options">
           <label className="field-label">
             生成流程
@@ -357,6 +399,7 @@ export default function RunPanel({
             </select>
           </label>
         </div>
+        )}
 
         <div className="run-actions">
           {pipeline === "actionMigrate" ? (

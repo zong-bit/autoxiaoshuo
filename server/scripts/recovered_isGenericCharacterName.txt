@@ -1,0 +1,10 @@
+function isGenericCharacterName(name) {
+  const clean = String(name || "").trim();
+  if (!clean) return true;
+  if (/^[一两二三四五六七八九十百\d]+\s*[个名]/.test(clean)) return true;
+  if (/^[几多][名个]/.test(clean)) return true;
+  if (/^众/.test(clean)) return true;
+  if (/们$/.test(clean)) return true;
+  if (/(粗声|低声|高声|厉声|笑着|骂|喊道|说道)/.test(clean)) return true;
+  return false;
+}

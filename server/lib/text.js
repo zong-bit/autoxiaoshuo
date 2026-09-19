@@ -60,6 +60,15 @@ export function sentenceIndexLabel(units, index) {
       (image) => String(image.label || "").trim() === target,
     );
     if (exact) return exact;
+    // 妆容/造型多变体：标签括号里的造型描述出现在本段原文中 → 优先选它
+    // （如「宗馨薇（绷带装）」且片段文本提到绷带装）
+    if (sourceText) {
+      const contextual = candidates.find((image) => {
+        const m = String(image.label || "").match(/[（(]([^）)]+)[）)]/);
+        return m && sourceText.includes(m[1]);
+      });
+      if (contextual) return contextual;
+    }
     const clothed = candidates.find(
       (image) => !/(裸|脱|无衣|赤|只穿)/.test(String(image.label || "")),
     );

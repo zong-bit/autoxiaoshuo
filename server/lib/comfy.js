@@ -48,6 +48,10 @@ function mimeFor(filename) {
   return "application/octet-stream";
 }
 
+// 提交前排队守卫的默认预算（30 分钟）：用户口径"15 秒视频大概率要 20 多分钟、不到 25 分钟"，
+// 取 30 分钟保守值——正片常常排在前序任务后面，预算短于正常排队就成了"每次都假报队列没排空"。
+export const DEFAULT_QUEUE_DRAIN_MS = 30 * 60 * 1000;
+
 export class ComfyClient {
   constructor(baseUrl) {
     this.baseUrl = String(baseUrl || "http://127.0.0.1:8188").replace(/\/+$/, "");
@@ -220,13 +224,75 @@ export class ComfyClient {
     return payload.prompt_id;
   }
 
-  async waitForHistory(promptId, { signal, onProgress, timeoutMs = 30 * 60 * 1000 } = {}) {
+  // 该 prompt 是否还在 ComfyUI 排队或执行中（模型加载阶段没有 step 进度，但任务确实在跑，
+  // 用队列存活判定避免把"正在加载模型/正在渲染"误杀成超时）。
+  async isPromptActive(promptId) {
+    try {
+      const queue = await this.requestJson(`${this.baseUrl}/queue`);
+      const inList = (list) =>
+        (Array.isArray(list) ? list : []).some((item) => String(item?.[0] ?? item?.prompt_id) === String(promptId));
+      return inList(queue.queue_running) || inList(queue.queue_pending);
+    } catch {
+      // 队列查询失败时保守当作"仍存活"，交给硬顶超时兜底，绝不因查询抖动误杀正在生成的任务。
+      return true;
+    }
+  }
+
+  // 等待该 prompt 彻底离开队列（取消/中断后 GPU 排空）。返回 true=已空闲，false=超时仍在跑。
+  // 重试前必须调用：旧任务没排空就重新提交＝两个渲染挤同一张卡，互相拖到双双超时。
+  async waitForIdle(promptId, maxMs = 120000, signal = null) {
+    const deadline = Date.now() + maxMs;
+    while (Date.now() < deadline) {
+      if (signal?.aborted) return false;
+      if (!(await this.isPromptActive(promptId))) return true;
+      await sleep(3000);
+    }
+    return !(await this.isPromptActive(promptId));
+  }
+
+  // 提交前守卫：等整台机器的队列（running+pending）排空再提交。
+  // GPU 锁本应保证串行，但超时取消后旧任务可能仍在收尾；不排空就提交＝双渲染挤一张卡互拖超时。
+  // 预算 30 分钟（见 DEFAULT_QUEUE_DRAIN_MS）：旧值 5 分钟比"15 秒视频要 20 多分钟"还短，
+  // 前序任务还在跑就必然等满 → 假报"队列未排空"。
+  async waitForQueueDrain(maxMs = DEFAULT_QUEUE_DRAIN_MS, signal = null) {
+    const deadline = Date.now() + maxMs;
+    for (;;) {
+      if (signal?.aborted) return false;
+      let busy = false;
+      try {
+        const queue = await this.requestJson(`${this.baseUrl}/queue`);
+        busy =
+          (Array.isArray(queue.queue_running) && queue.queue_running.length > 0) ||
+          (Array.isArray(queue.queue_pending) && queue.queue_pending.length > 0);
+      } catch {
+        busy = false; // 查询失败不阻塞提交
+      }
+      if (!busy) return true;
+      if (Date.now() >= deadline) return false;
+      await sleep(5000);
+    }
+  }
+
+  // 单次拉取 history 条目（超时后抢救"其实刚好完成"的结果用）。
+  async getHistoryEntry(promptId) {
+    try {
+      const history = await this.requestJson(`${this.baseUrl}/history/${promptId}`);
+      return history[promptId] || null;
+    } catch {
+      return null;
+    }
+  }
+
+  async waitForHistory(promptId, { signal, onProgress, timeoutMs = 60 * 60 * 1000, stallMs = 15 * 60 * 1000 } = {}) {
     const startedAt = Date.now();
     // 实时进度：/history/<id> 只在任务完成后才有条目，执行期间的 progress 只能从
     // WebSocket 事件流拿（ComfyUI 每个采样步都会推 progress 事件）。
     // 节流 2 秒：每步都回调会让 SSE 全量推送打满前端主线程。
     let ws = null;
     let lastLiveProgressAt = 0;
+    // 保活时钟：任何"仍在推进"的证据（step 进度事件 / 任务还在队列里）都刷新它。
+    // 只有连续 stallMs 毫无进展才判卡死，避免把慢速但正常的渲染（尤其模型加载首步）误杀。
+    let lastActivityAt = Date.now();
     try {
       const wsUrl = `${this.baseUrl.replace(/^http/, "ws")}/ws?clientId=${encodeURIComponent(this.clientId)}`;
       ws = new WebSocket(wsUrl);
@@ -234,6 +300,7 @@ export class ComfyClient {
         try {
           const message = JSON.parse(event.data);
           if (message.type !== "progress" || message.data?.prompt_id !== promptId) return;
+          lastActivityAt = Date.now();
           const now = Date.now();
           if (now - lastLiveProgressAt < 2000) return;
           lastLiveProgressAt = now;
@@ -249,6 +316,7 @@ export class ComfyClient {
         ws?.close();
       } catch {}
     };
+    let lastQueueCheckAt = 0;
     try {
       while (!signal?.aborted) {
         const history = await this.requestJson(`${this.baseUrl}/history/${promptId}`);
@@ -260,7 +328,11 @@ export class ComfyClient {
           if (Array.isArray(last) && last[0] === "progress" && typeof onProgress === "function") {
             onProgress({ value: last[1], max: last[2] });
           }
-          if (status.status === "error") {
+          // 快速失败：任务一旦报错立即抛出，不再空转——此前只认 status.status==="error"，
+          // 而部分 ComfyUI 版本只在 messages 里推 execution_error、status_str 才是 "error"，
+          // 导致节点 1 秒就崩的任务被当成"仍在推进"（队列存活刷新保活时钟）白等满 15 分钟预算。
+          const hasExecutionError = messages.some((item) => Array.isArray(item) && item[0] === "execution_error");
+          if (status.status === "error" || status.status_str === "error" || hasExecutionError) {
             const message = messages.find((item) => Array.isArray(item) && item[0] === "execution_error");
             try {
               await fs.writeFile(
@@ -268,13 +340,27 @@ export class ComfyClient {
                 JSON.stringify(entry.prompt || {}, null, 2),
               );
             } catch {}
-            throw new Error(`ComfyUI 执行失败：${JSON.stringify(message || status).slice(0, 800)}`);
+            const errNode = message?.[1]?.node_type ? `节点 ${message[1].node_type}：` : "";
+            const errMsg = message?.[1]?.exception_message || JSON.stringify(message || status).slice(0, 800);
+            throw new Error(`ComfyUI 执行失败：${errNode}${String(errMsg).slice(0, 800)}`);
           }
           if (status.completed || status.status === "success") {
             return entry;
           }
         }
-        if (Date.now() - startedAt > timeoutMs) {
+        // 队列存活探测（10 秒一次）：任务还在 running/pending 就刷新保活时钟——
+        // 模型加载、长步采样这些"没有 step 事件但确实在跑"的阶段不再被误判卡死。
+        const now = Date.now();
+        if (now - lastQueueCheckAt > 10000) {
+          lastQueueCheckAt = now;
+          if (await this.isPromptActive(promptId)) lastActivityAt = now;
+        }
+        // 卡死判定：连续 stallMs 无任何进度证据（step 事件/队列存活）才杀；
+        // 硬顶判定：超过用户可调的总预算 timeoutMs 无条件杀（防真·无限挂起）。
+        if (now - lastActivityAt > stallMs && !(await this.isPromptActive(promptId))) {
+          throw new Error(`ComfyUI 生成停滞（连续 ${Math.round(stallMs / 60000)} 分钟无进度且不在队列中）`);
+        }
+        if (now - startedAt > timeoutMs) {
           throw new Error("ComfyUI 生成超时");
         }
         await sleep(1200);

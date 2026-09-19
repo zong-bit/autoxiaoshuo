@@ -1,0 +1,5 @@
+function normalizeAppearance(value) {
+  return String(value || "")
+    .replace(/[\s，,。.、；;：:！!？?（）()【】\[\]{}""''「」\-—_/\\|]/g, "")
+    .toLowerCase();
+}

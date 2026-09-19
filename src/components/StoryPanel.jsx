@@ -1,7 +1,10 @@
-import { useRef } from "react";
-import { BookOpen, FileText, WandSparkles, Save, Trash2, ScanSearch, StopCircle } from "lucide-react";
+import { useEffect, useRef } from "react";
+import { BookOpen, FileText, WandSparkles, Save, Trash2, ScanSearch, StopCircle, ChevronDown, ChevronUp } from "lucide-react";
 
 export default function StoryPanel({
+  collapsed = false,
+  onToggleCollapse,
+  hasSegments = false,
   story,
   notes,
   duration,
@@ -23,6 +26,21 @@ export default function StoryPanel({
   onDeleteProject,
 }) {
   const fileRef = useRef(null);
+  const autoCollapsedRef = useRef(false);
+  // 首次出现分段且用户从未手动折叠/展开过：自动折叠，把空间让给分段区
+  useEffect(() => {
+    if (!hasSegments || autoCollapsedRef.current) return;
+    let saved = null;
+    try {
+      saved = localStorage.getItem("story-panel-collapsed");
+    } catch {
+      saved = "1";
+    }
+    if (saved === null) {
+      autoCollapsedRef.current = true;
+      onToggleCollapse?.(true);
+    }
+  }, [hasSegments, onToggleCollapse]);
   const sentenceCount = story ? story.split(/[。！？!?；;\n]+/).filter((part) => part.trim()).length : 0;
   const charCount = story ? story.length : 0;
   const freeCameraMarker = "## 运镜模式：自由运镜";
@@ -51,6 +69,13 @@ export default function StoryPanel({
   return (
     <section className="panel">
       <div className="panel-head">
+        <button
+          className="panel-collapse-btn"
+          title={collapsed ? "展开剧情原文" : "折叠剧情原文（分段后默认收起）"}
+          onClick={() => onToggleCollapse?.(!collapsed)}
+        >
+          {collapsed ? <ChevronDown size={16} /> : <ChevronUp size={16} />}
+        </button>
         <div className="panel-title">
           <BookOpen size={17} />
           <h2>{inputMode === "screenplay" ? "剧本直入" : "小说 / 剧情"}</h2>
@@ -91,6 +116,7 @@ export default function StoryPanel({
         </div>
       </div>
 
+      {!collapsed && (
       <div className="panel-body">
         {inputMode === "screenplay" && (
           <div className="screenplay-hint">
@@ -218,6 +244,7 @@ export default function StoryPanel({
           </div>
         )}
       </div>
+      )}
     </section>
   );
 }

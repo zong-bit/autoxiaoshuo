@@ -22,9 +22,9 @@ import {
   Trash2,
   Clapperboard,
   StopCircle,
+  Loader2,
 } from "lucide-react";
 import { assetAvailable } from "../lib/assets.js";
-import { mediaUrl } from "../lib/url.js";
 import CameraPreviewModal from "./CameraPreviewModal.jsx";
 
 const MODE_CLASS = {
@@ -283,7 +283,8 @@ function StoryboardBar({ listRef }) {
     const usable = Math.max(1, rect.width * (1 - state.thumbPct / 100));
     const ratio = Math.min(1, Math.max(0, (clientX - rect.left - (rect.width * state.thumbPct) / 200) / usable));
     const max = el.scrollWidth - el.clientWidth;
-    el.scrollTo({ left: ratio * max });
+    // 拖动时直接赋值 scrollLeft（瞬时）：列表的 scroll-behavior:smooth 会与快速 seek 打架导致卡顿
+    el.scrollLeft = ratio * max;
   };
 
   if (state.overflow <= 1) return null;
@@ -363,6 +364,8 @@ export default function SegmentsPanel({
   reattributing,
   onOpenPreview,
   jobId,
+  onPlaySegment,
+  onStartCardResize,
 }) {
   const [copiedIndex, setCopiedIndex] = useState(null);
   const [cameraEditorIndex, setCameraEditorIndex] = useState(null);
@@ -672,19 +675,37 @@ export default function SegmentsPanel({
                         {segment.timeSkip?.durationText ? ` · 时间跳跃 ${segment.timeSkip.durationText}` : ""}
                       </span>
                     </span>
+                    <button
+                      type="button"
+                      className={`segment-play-key ${videoResult ? "has-video" : "is-disabled"}`}
+                      title={
+                        videoResult
+                          ? "在大播放窗播放本段"
+                          : isPending
+                            ? "正在生成…"
+                            : "本段尚未生成视频"
+                      }
+                      disabled={!videoResult}
+                      onClick={(event) => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        if (!videoResult) return;
+                        onPlaySegment?.({
+                          videoUrl: videoResult.videoUrl,
+                          segmentIndex: videoResult.segmentIndex,
+                          title: segment.title || `片段 ${index + 1}`,
+                        });
+                      }}
+                    >
+                      {isPending ? <Loader2 size={16} className="spin" /> : <Play size={16} />}
+                    </button>
                     <ChevronDown className="segment-chevron" size={15} />
+                    <span
+                      className="segment-card-resize"
+                      title="拖动调整所有分段卡统一宽度"
+                      onMouseDown={(event) => onStartCardResize?.(event)}
+                    />
                   </summary>
-
-                  <div className={`storyboard-video ${videoResult ? "has-video" : ""} ${isPending ? "is-pending" : ""}`}>
-                    {videoResult ? (
-                      <video src={mediaUrl(videoResult.videoUrl)} controls preload="metadata" />
-                    ) : (
-                      <div className="storyboard-placeholder">
-                        <Film size={20} />
-                        <span>{isPending ? "正在生成…" : "未生成"}</span>
-                      </div>
-                    )}
-                  </div>
 
                   <div className="segment-detail">
                     {logicFailed && (

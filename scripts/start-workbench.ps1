@@ -1,6 +1,5 @@
 ﻿param(
-  [switch]$NoBuild,
-  [switch]$NoBrowser
+  [switch]$NoBuild
 )
 
 $ErrorActionPreference = "Stop"
@@ -9,7 +8,6 @@ Set-Location $root
 
 $port = 8787
 $healthUrl = "http://127.0.0.1:$port/api/health"
-$appUrl = "http://127.0.0.1:$port"
 $pidFile = Join-Path $root "data\server.pid"
 
 function Test-Server {
@@ -21,11 +19,9 @@ function Test-Server {
   }
 }
 
+# 只负责启动后端服务，绝不打开浏览器/网页（用户 2026-09-10 定稿）
 if (Test-Server) {
-  Write-Host "工作台已经在运行：$appUrl"
-  if (-not $NoBrowser) {
-    Start-Process $appUrl
-  }
+  Write-Host "后端已经在运行（端口 $port），无需重复启动。"
   exit 0
 }
 
@@ -66,15 +62,12 @@ for ($i = 0; $i -lt 40; $i += 1) {
     if (Test-Path $errLog) {
       $detail = (Get-Content $errLog -Raw -ErrorAction SilentlyContinue)
     }
-    throw "工作台启动失败：$detail"
+    throw "后端启动失败：$detail"
   }
 }
 
 if (-not $ready) {
-  throw "工作台启动超时，请查看 data\logs\server.err.log。"
+  throw "后端启动超时，请查看 data\logs\server.err.log。"
 }
 
-Write-Host "工作台已启动：$appUrl"
-if (-not $NoBrowser) {
-  Start-Process $appUrl
-}
+Write-Host "后端已启动（端口 $port）。接着双击「启动客户端.bat」打开客户端。"

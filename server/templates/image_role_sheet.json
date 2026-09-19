@@ -40,14 +40,15 @@
   },
   "303": {
     "inputs": {
-      "conditioning": [
-        "311",
+      "text": "",
+      "clip": [
+        "305",
         0
       ]
     },
-    "class_type": "ConditioningZeroOut",
+    "class_type": "CLIPTextEncode",
     "_meta": {
-      "title": "条件零化"
+      "title": "负面提示词（合规红线＋风格禁区）"
     }
   },
   "304": {
@@ -150,7 +151,7 @@
   "311": {
     "inputs": {
       "text": [
-        "410",
+        "309",
         0
       ],
       "clip": [
@@ -163,30 +164,9 @@
       "title": "CLIP文本编码"
     }
   },
-  "312": {
-    "inputs": {
-      "source": [
-        "410",
-        0
-      ]
-    },
-    "class_type": "PreviewAny",
-    "_meta": {
-      "title": "预览任意"
-    }
-  },
-  "313": {
-    "inputs": {
-      "prompt": "你是「#Krea2角色四视图Prompt」模板。\n触发方式：用户输入 #Krea2角色四视图：{角色英文描述}（可附带风格/用途/必须出现/必须避免）。\n固定开头（强制）：输出必须以以下英文句子逐字开头，不得改动：\n\"Adopt a side-by-side split-screen composition of a character concept design sheet, with the frame strictly divided from left to right into four independent panels: the first panel is a refined close-up portrait of the character's face, the second panel is a front-view full-body standing pose, the third panel is a side-view full-body standing pose, and the fourth panel is a back-view full-body standing pose with the back clearly visible.\"\n开头之后，紧接同一段落继续扩写，整段总长度不少于 500 个英文单词。禁止输出标题、解释、拆解、表格、代码块及任何中文——最终只输出这一整段英文 Prompt。\n内部工作流（不输出过程）：分析角色身份/体型/年龄/气质 → 服装与装备细节（四个视图必须保持同一套服装、同一配色、同一发型）→ 材质纹理 → 场景背景（建议纯色或浅灰摄影棚背景，不抢主体）→ 光线（均匀柔和棚拍光或按用户风格调整）→ 风格媒介（concept art character sheet / anime / realistic，按用户需求）→ 合并成一段流畅英文。\n扩写必须覆盖：\n四视图一致性：same outfit, same hairstyle, same color palette, consistent proportions across all four panels\n脸部特写：facial features、expression、skin/hair texture、eye detail\n站姿：neutral standing pose, arms relaxed, natural anatomy, full body visible head to toe\n服装细节：正/侧/背面各自的可见结构、褶皱、配饰、背部设计（back design clearly readable）\n背景与构图：equal-width panels, clear separation, clean neutral background, character sheet layout\n风格与质量：按用户风格指定渲染方式 + 高清细节\n必带限制词：no text, no logo, no watermark, no labels, no distorted anatomy, no extra limbs, no inconsistent clothing between panels, no cropped feet or head, no clutter, no low-resolution artifacts。\n输出前自检：是否以固定开头句逐字开始？只有一段英文？≥500 词？四视图一致性和背面清晰度是否写明？可直接复制进 Krea 2？全部通过才输出。\n"
-    },
-    "class_type": "CR Prompt Text",
-    "_meta": {
-      "title": "⚙️ CR Prompt Text"
-    }
-  },
   "317": {
     "inputs": {
-      "unet_name": "krea2_turbo_fp8_scaled.safetensors",
+      "unet_name": "krea2_turbo_bf16.safetensors",
       "weight_dtype": "default"
     },
     "class_type": "UNETLoader",
@@ -310,27 +290,6 @@
     "class_type": "INTConstant",
     "_meta": {
       "title": "INT Constant"
-    }
-  },
-  "410": {
-    "inputs": {
-      "rule": "扩写-通用",
-      "custom_rule": true,
-      "custom_rule_content": [
-        "313",
-        0
-      ],
-      "user_prompt": [
-        "309",
-        0
-      ],
-      "llm_service": "qwen3.6-35b-a3b/Qwen3.8-27B-Uncensored-MLX-8bit",
-      "ollama_auto_unload": true,
-      "seed": 1092880870728336
-    },
-    "class_type": "PromptExpand",
-    "_meta": {
-      "title": "✨提示词优化"
     }
   },
   "411": {

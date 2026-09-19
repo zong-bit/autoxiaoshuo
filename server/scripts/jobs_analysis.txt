@@ -1,0 +1,422 @@
+﻿ 1552- 1560     9  schedulePersist
+ 1561- 1579    19  persistJob
+ 1580- 1651    72  loadPersisted
+ 1652- 1731    80  createJob
+ 1732- 1817    86  createHqJob
+ 1818- 1823     6  get
+ 1824- 1831     8  getRegistries
+ 1832- 1841    10  getRegistry
+ 1842- 1850     9  setRegistry
+ 1851- 1867    17  _runAgentStage
+ 1868- 1873     6  list
+ 1874- 1913    40  deleteJob
+ 1914- 1963    50  cancel
+ 1964- 2022    59  awaitPositionConfirm
+ 2023- 2041    19  attachOpeningGateDecision
+ 2042- 2057    16  attachChainGateDecision
+ 2058- 2113    56  resolvePositionConfirm
+ 2114- 2156    43  generateSceneWhiteMembrane
+ 2157- 2214    58  generateCharacterWhiteMembranes
+ 2215- 2266    52  createWhiteMembraneGate
+ 2267- 2285    19  awaitWhiteMembraneConfirm
+ 2286- 2355    70  resolveWhiteMembraneConfirm
+ 2356- 2360     5  whiteMembraneGatePromise
+ 2361- 2373    13  findPositionConfirmJob
+ 2374- 2401    28  refreshPositionConfirmContext
+ 2402- 2697   296  synthesizePositionViaDraft
+ 2698- 2788    91  runPositionPipeline
+ 2789- 2808    20  addEvent
+ 2809- 2821    13  emitEphemeral
+ 2822- 2831    10  agentStopForUnsolved
+ 2832- 2860    29  publicJob
+ 2861- 2882    22  subscribe
+ 2883- 2896    14  run
+ 2897- 4501  1605  runNow
+ 4502- 4529    28  finalizeJob
+ 4530- 4547    18  markReplayCameraEligible
+ 4548- 4746   199  runHqReplay
+ 4747- 4830    84  resolveRenderWorkers
+ 4831- 4860    30  resolveValidationWorker
+ 4861- 4894    34  segmentPublic
+ 4895- 4919    25  resolveJobCast
+ 4920- 4943    24  buildPropsFromSegments
+ 4944- 4959    16  staleCharacterImageIds
+ 4960- 5018    59  generateAssetFor
+ 5019- 5094    76  missingAssetsFor
+ 5095- 5117    23  generateAssetAsync
+ 5118- 5247   130  ensureMissingAssets
+ 5248- 5282    35  composeScenePrompt
+ 5283- 5358    76  ensureChainSceneImages
+ 5359- 5372    14  syncPositionConfirmFlagsFromLibrary
+ 5373- 5802   430  ensureChainPositionImages
+ 5803- 5814    12  findSegmentIndexByScene
+ 5815- 5906    92  auditLayoutVsScene
+ 5907- 6059   153  synthesizeChainPositionImage
+ 6060- 6088    29  buildOpeningFramePlan
+ 6089- 6640   552  ensureOpeningFrame
+ 6641- 6919   279  segmentStory
+ 6920- 6994    75  repairSegmentCoverage
+ 6995- 7030    36  makeFillSegment
+ 7031- 7058    28  attributeStandaloneSegments
+ 7059- 7092    34  reattributeDialogues
+ 7093- 7292   200  attributeDialogues
+ 7293- 7522   230  enrichSegments
+ 7523- 8382   860  generateScenePrompt
+ 8383- 8398    16  runSegment
+ 8399- 8441    43  adaptWorkflowForWorker
+ 8442- 8500    59  refreshPositionLayoutFromImage
+ 8501- 8533    33  validateCameraPreviewLayout
+ 8534- 9050   517  runSegmentInner
+ 9051- 9067    17  resultPublic
+
+==== 明细 ====
+
+## schedulePersist (9 行)
+  imports: 
+  topFns: 
+  this: persistJob
+
+## persistJob (19 行)
+  imports: fs, path, JOBS_DIR
+  topFns: 
+  this: 
+
+## loadPersisted (72 行)
+  imports: fs, path, JOBS_DIR
+  topFns: collectCastNames, syncDialogueFields
+  this: createWhiteMembraneGate
+
+## createJob (80 行)
+  imports: path, crypto, loadSettings, UPLOADS_DIR, listImages
+  topFns: collectCastNames, syncDialogueFields
+  this: 
+
+## createHqJob (86 行)
+  imports: fs, path, crypto, loadSettings, JOBS_DIR
+  topFns: validateTailFrame
+  this: 
+
+## get (6 行)
+  imports: 
+  topFns: 
+  this: 
+
+## getRegistries (8 行)
+  imports: syncRegistriesFromDisk, ensureRegistriesForJob
+  topFns: 
+  this: get, schedulePersist
+
+## getRegistry (10 行)
+  imports: syncRegistriesFromDisk, isRegistryKind, ensureRegistriesForJob
+  topFns: 
+  this: get, schedulePersist
+
+## setRegistry (9 行)
+  imports: writeRegistry
+  topFns: 
+  this: get, schedulePersist
+
+## _runAgentStage (17 行)
+  imports: setStageState
+  topFns: 
+  this: addEvent
+
+## list (6 行)
+  imports: 
+  topFns: 
+  this: publicJob
+
+## deleteJob (40 行)
+  imports: fs, path, loadSettings, JOBS_DIR, resolveOutputDir
+  topFns: 
+  this: 
+
+## cancel (50 行)
+  imports: cancelActiveLlmRequests
+  topFns: 
+  this: get, addEvent
+
+## awaitPositionConfirm (59 行)
+  imports: 
+  topFns: 
+  this: addEvent
+
+## attachOpeningGateDecision (19 行)
+  imports: 
+  topFns: 
+  this: addEvent
+
+## attachChainGateDecision (16 行)
+  imports: 
+  topFns: 
+  this: addEvent
+
+## resolvePositionConfirm (56 行)
+  imports: listImages, updateImage
+  topFns: 
+  this: get
+
+## generateSceneWhiteMembrane (43 行)
+  imports: path, loadSettings, UPLOADS_DIR, ensureTrellisScene
+  topFns: 
+  this: addEvent
+
+## generateCharacterWhiteMembranes (58 行)
+  imports: path, loadSettings, UPLOADS_DIR, ensureTrellisCharacter, ensureCharacterRig
+  topFns: 
+  this: addEvent
+
+## createWhiteMembraneGate (52 行)
+  imports: 
+  topFns: 
+  this: 
+
+## awaitWhiteMembraneConfirm (19 行)
+  imports: 
+  topFns: 
+  this: createWhiteMembraneGate, addEvent
+
+## resolveWhiteMembraneConfirm (70 行)
+  imports: normalizeBlockingLayout
+  topFns: clamp
+  this: get, addEvent
+
+## whiteMembraneGatePromise (5 行)
+  imports: 
+  topFns: 
+  this: 
+
+## findPositionConfirmJob (13 行)
+  imports: 
+  topFns: 
+  this: 
+
+## refreshPositionConfirmContext (28 行)
+  imports: 
+  topFns: 
+  this: addEvent
+
+## synthesizePositionViaDraft (296 行)
+  imports: fs, path, UPLOADS_DIR, JOBS_DIR, agent, ComfyClient, buildWorkflow, gpuGroupForUrl, withGpuQueue, verifyWithRetry, buildPositionFramePrompt, extractVideoFrame
+  topFns: estimateSegmentTimeoutMs
+  this: adaptWorkflowForWorker, findSegmentIndexByScene, agentStopForUnsolved
+
+## runPositionPipeline (91 行)
+  imports: runPositionSynthesis, judgePositionCandidates
+  topFns: 
+  this: synthesizePositionViaDraft, addEvent
+
+## addEvent (20 行)
+  imports: 
+  topFns: 
+  this: schedulePersist
+
+## emitEphemeral (13 行)
+  imports: 
+  topFns: 
+  this: 
+
+## agentStopForUnsolved (10 行)
+  imports: 
+  topFns: 
+  this: addEvent, persistJob
+
+## publicJob (29 行)
+  imports: 
+  topFns: 
+  this: 
+
+## subscribe (22 行)
+  imports: 
+  topFns: 
+  this: get, publicJob
+
+## run (14 行)
+  imports: 
+  topFns: 
+  this: runNow
+
+## runNow (1605 行)
+  imports: fs, path, serverInfoLine, loadSettings, UPLOADS_DIR, agent, ComfyClient, gpuGroupForUrl, gpuQueueStats, extractProcessFrames, cleanupProcessFrames, repairTailFrameFile, extractGlobalNotes, isFreeCameraMode, runSoundDesignStage, runStyleStage, runScenesStage, runTransitionsStage, runScriptStage, runCharacterStage, runPropsStage, setStageState, ensureStageState
+  topFns: sleep, waitForComfyReady, sceneReallyChanges, buildSceneChains, applyTailFrameRevision, validateTailFrame, classifyTailMismatch, validateSegmentProcess, exportFile, persistRelationAnchor
+  this: addEvent, publicJob, runHqReplay, finalizeJob, segmentStory, repairSegmentCoverage, attributeDialogues, enrichSegments, buildPropsFromSegments, ensureMissingAssets, _runAgentStage, schedulePersist, runSegment, agentStopForUnsolved, ensureChainSceneImages, ensureOpeningFrame, ensureChainPositionImages, resolveValidationWorker, segmentPublic, generateScenePrompt, persistJob, markReplayCameraEligible, resultPublic, resolveRenderWorkers
+
+## finalizeJob (28 行)
+  imports: ComfyClient
+  topFns: 
+  this: persistJob, publicJob
+
+## markReplayCameraEligible (18 行)
+  imports: fs, path, JOBS_DIR
+  topFns: 
+  this: 
+
+## runHqReplay (199 行)
+  imports: fs, path, JOBS_DIR, ComfyClient
+  topFns: waitForComfyReady, validateTailFrame
+  this: addEvent, validateCameraPreviewLayout, resolveRenderWorkers, segmentPublic, runSegment, resultPublic
+
+## resolveRenderWorkers (84 行)
+  imports: ComfyClient, requiredVideoModels
+  topFns: 
+  this: addEvent
+
+## resolveValidationWorker (30 行)
+  imports: 
+  topFns: 
+  this: addEvent
+
+## segmentPublic (34 行)
+  imports: 
+  topFns: 
+  this: 
+
+## resolveJobCast (25 行)
+  imports: parseScreenplay
+  topFns: 
+  this: 
+
+## buildPropsFromSegments (24 行)
+  imports: 
+  topFns: 
+  this: addEvent
+
+## staleCharacterImageIds (16 行)
+  imports: 
+  topFns: characterImageStale
+  this: resolveJobCast
+
+## generateAssetFor (59 行)
+  imports: path, runImageWorkflow, addImage
+  topFns: 
+  this: addEvent, resolveJobCast
+
+## missingAssetsFor (76 行)
+  imports: 
+  topFns: assetAlreadyExists
+  this: staleCharacterImageIds, resolveJobCast
+
+## generateAssetAsync (23 行)
+  imports: 
+  topFns: 
+  this: get, schedulePersist, generateAssetFor, persistJob, addEvent
+
+## ensureMissingAssets (130 行)
+  imports: imageNodeCountFor
+  topFns: assetAlreadyExists
+  this: resolveJobCast, staleCharacterImageIds, addEvent, generateAssetFor
+
+## composeScenePrompt (35 行)
+  imports: chatJson, agent
+  topFns: 
+  this: 
+
+## ensureChainSceneImages (76 行)
+  imports: path, runImageWorkflow, imageNodeCountFor, addImage, writeRegistry
+  topFns: matchSceneImage
+  this: addEvent, composeScenePrompt, schedulePersist
+
+## syncPositionConfirmFlagsFromLibrary (14 行)
+  imports: listImages
+  topFns: 
+  this: 
+
+## ensureChainPositionImages (430 行)
+  imports: path, UPLOADS_DIR, pickCharacterImage, removeImage, normalizeBlockingLayout, blockingFingerprint, layoutToText, constrainDoorLayout, describeOpeningLayout, describeCharacterGeometry, verifyPositionImage
+  topFns: sceneReallyChanges, matchSceneImage, collectCastNames, resolveSegmentCharacters
+  this: syncPositionConfirmFlagsFromLibrary, addEvent, refreshPositionLayoutFromImage, attachChainGateDecision, awaitPositionConfirm, generateSceneWhiteMembrane, generateCharacterWhiteMembranes, awaitWhiteMembraneConfirm, resolveRenderWorkers, whiteMembraneGatePromise, synthesizeChainPositionImage
+
+## findSegmentIndexByScene (12 行)
+  imports: 
+  topFns: 
+  this: 
+
+## auditLayoutVsScene (92 行)
+  imports: path, UPLOADS_DIR, agent, auditLayoutAgainstScene, fitVisionLayoutCamera
+  topFns: 
+  this: addEvent, findSegmentIndexByScene, agentStopForUnsolved
+
+## synthesizeChainPositionImage (153 行)
+  imports: path, UPLOADS_DIR, pickCharacterImage, addImage, normalizeBlockingLayout, blockingFingerprint, renderAnnotatedBase, ensureTempDir, tempAnnotatedPath, constrainDoorLayout, renderBlockOverlayFile, overlayColorLegend
+  topFns: extractSpatialBrief
+  this: addEvent, auditLayoutVsScene, runPositionPipeline
+
+## buildOpeningFramePlan (29 行)
+  imports: pickCharacterImage
+  topFns: matchSceneImage, resolveSegmentCharacters
+  this: 
+
+## ensureOpeningFrame (552 行)
+  imports: path, UPLOADS_DIR, addImage, removeImage, normalizeBlockingLayout, blockingFingerprint, renderAnnotatedBase, ensureTempDir, tempAnnotatedPath, layoutToText, constrainDoorLayout, renderBlockOverlayFile, overlayColorLegend, describeOpeningLayout, verifyPositionImage
+  topFns: extractSpatialBrief
+  this: syncPositionConfirmFlagsFromLibrary, buildOpeningFramePlan, addEvent, refreshPositionLayoutFromImage, attachOpeningGateDecision, awaitPositionConfirm, auditLayoutVsScene, whiteMembraneGatePromise, generateSceneWhiteMembrane, generateCharacterWhiteMembranes, awaitWhiteMembraneConfirm, runPositionPipeline
+
+## segmentStory (279 行)
+  imports: path, UPLOADS_DIR, splitUnits, extractUnits, chunkUnits, chatJson, basicSegmentationSystem, basicSegmentationUser, demoSegmentStoryWithDelay, normalizeImagePrompts, parseScreenplay, detectScreenplay, extractGlobalNotes, runSkeletonStage, skeletonSceneOrder, segmentSystem, buildSegmentUser, ensureStageState
+  topFns: clamp, collectCastNames, normalizeCharacterPositions, normalizeStateChanges, dialogueFieldsFor, mergeTinySegments, normalizeShots
+  this: addEvent, enrichSegments, _runAgentStage, schedulePersist, repairSegmentCoverage
+
+## repairSegmentCoverage (75 行)
+  imports: splitUnits, extractUnits
+  topFns: collectCastNames, dialogueFieldsFor
+  this: makeFillSegment
+
+## makeFillSegment (36 行)
+  imports: extractUnits
+  topFns: dialogueFieldsFor
+  this: 
+
+## attributeStandaloneSegments (28 行)
+  imports: 
+  topFns: 
+  this: attributeDialogues
+
+## reattributeDialogues (34 行)
+  imports: 
+  topFns: collectCastNames, dialogueFieldsFor
+  this: get, addEvent, attributeDialogues, persistJob
+
+## attributeDialogues (200 行)
+  imports: formatDialogueLine, chatJson
+  topFns: isVoiceLabelName, collectCastNames
+  this: addEvent
+
+## enrichSegments (230 行)
+  imports: extractDialogueLines, extractDialogueDetails, chatJson, enrichSystem, enrichUser, normalizeImagePrompts, isFreeCameraMode
+  topFns: cleanDialogueText, contentFitIssue, dialogueBudgetIssue, dialogueDeliveryIssue, collectCastNames, resolveSegmentCharacters, normalizeCharacterPositions, normalizeStateChanges, ensureVoiceoverMarks, normalizeShots
+  this: 
+
+## generateScenePrompt (860 行)
+  imports: path, UPLOADS_DIR, extractDialogueLines, extractDialogueDetails, extractDialogueDelivery, pickCharacterImage, dialogueModeOf, chatJson, agent, promptSystem, promptUser, demoScenePrompt, buildWorkflow, listAudioAssets, AUDIO_UPLOADS_DIR, isFreeCameraMode
+  topFns: collectCastNames, resolveSegmentCharacters, foreignCharacterName, stripVoiceoverMark, meetsPromptMinimum, findStaticAppearanceIssues, findMissingDialogue, findPoseContradictions, sanitizeReverseCowgirlTerms, sanitizeStaticAppearance, checkPromptLogic, checkTailDifferentiation
+  this: addEvent
+
+## runSegment (16 行)
+  imports: gpuGroupForUrl, withGpuQueue
+  topFns: 
+  this: runSegmentInner, addEvent
+
+## adaptWorkflowForWorker (43 行)
+  imports: bypassModelAttentionBackend
+  topFns: 
+  this: addEvent
+
+## refreshPositionLayoutFromImage (59 行)
+  imports: path, UPLOADS_DIR, pickCharacterImage, updateImage, normalizeBlockingLayout, blockingFingerprint, describeLayoutFromPositionImage
+  topFns: 
+  this: addEvent
+
+## validateCameraPreviewLayout (33 行)
+  imports: fs, path, JOBS_DIR, blockingFingerprint
+  topFns: 
+  this: 
+
+## runSegmentInner (517 行)
+  imports: fs, path, JOBS_DIR, writeDemoArtifacts, ComfyClient, buildWorkflow, runTechnicalQc, splitVideoSegment, extractAudioFromVideo, probeVideo
+  topFns: sleep, estimateSegmentTimeoutMs, isCameraRefSource, sanitizeFileName, buildSegmentBaseName, exportFile, localUrl
+  this: validateCameraPreviewLayout, addEvent, adaptWorkflowForWorker
+
+## resultPublic (17 行)
+  imports: 
+  topFns: 
+  this: 

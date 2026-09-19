@@ -6,7 +6,8 @@ import cors from "cors";
 import multer from "multer";
 import { loadSettings, saveSettings, publicSettings, DATA_DIR, UPLOADS_DIR, JOBS_DIR, loadSettingsProfiles, saveSettingsProfile, applySettingsProfile, deleteSettingsProfile } from "./lib/settings.js";
 import { SERVER_INFO } from "./lib/serverInfo.js";
-import { listImages, addImage, updateImage, removeImage } from "./lib/store.js";
+import { listImages, addImage, updateImage, removeImage, confirmImage, unconfirmImage, setImageDescribe, UPLOAD_IMAGE_KINDS } from "./lib/store.js";
+import { describeImageInBackground, describeOneImage, describeScanStatus, startLibraryDescribeScan } from "./lib/imageDescribe.js";
 import {
   listAudioAssets,
   addAudioAsset,
@@ -28,22 +29,15 @@ import { auditScript } from "./lib/scriptAudit.js";
 import { runImageWorkflow, imageWorkflowBaseUrl } from "./lib/imageWorkflows.js";
 import { extractGlobalNotes, isFreeCameraMode } from "./lib/notes.js";
 import { extractDialogueLines } from "./lib/text.js";
-import {
-  normalizeBlockingLayout,
-  blockingFingerprint,
-  layoutToText,
-  renderAnnotatedBase,
-  ensureTempDir,
-  tempAnnotatedPath,
-  constrainDoorLayout,
-} from "./lib/blocking.js";
-import { describeCameraPlan, CAMERA_REF_FILE_PREFIX } from "./lib/cameraPreview.js";
 import { importSceneFromReport, runImg2Scene } from "./lib/sceneImport.js";
 import { runTrellisScene, runTrellisCharacter, runTrellisMultiview, runCharacterRig, ensureCharacterRig, listTrellisModels, listImageTrellisAssets, deleteTrellisAsset } from "./lib/trellis.js";
 import { probeVideo } from "./lib/qc.js";
 import { listAssetSets, saveAssetSet, applyAssetSet, deleteAssetSet } from "./lib/assetSets.js";
 import { listVideoTemplates } from "./lib/workflow.js";
 import * as agent from "./lib/agent.js";
+import { identityTableJson } from "./lib/agentIdentity.js";
+import { approveStage } from "./lib/pipeline/orchestrator.js";
+import { streamZip } from "./lib/zipstream.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -427,14 +421,76 @@ app.post(
   upload.single("file"),
   runHandler(async (req, res) => {
     if (!req.file) throw new Error("没有收到图片文件");
+    // 类别必填（用户 2026-09-19 定稿）：入库 kind 默认落 "other" 曾让用户上传的「天空城」场景图
+    // 全项目判成"没有场景图"（matchSceneImage 只认 kind==="scene"），反复重画、转场缺图、参考图挂不上。
+    // 所以这里不许留空、不许瞎填——类别决定程序能不能在流水线里找到这张图。
+    const kind = String(req.body.kind || "").trim();
+    if (!kind) {
+      throw new Error("上传图片必须指定类别（场景图/角色参考图/道具参考图/其他），不能留空——类别决定程序能不能在流水线里找到这张图");
+    }
+    if (!UPLOAD_IMAGE_KINDS.includes(kind)) {
+      throw new Error(
+        `上传图片的类别「${kind}」不合法：只能是 ${UPLOAD_IMAGE_KINDS.join(" / ")}（场景图/角色参考图/道具参考图/其他）——地图/位置图/站位标注等只由程序产出，不接受上传`,
+      );
+    }
     const image = await addImage({
       filePath: req.file.path,
       originalName: req.file.originalname,
       label: req.body.label,
-      kind: req.body.kind,
+      kind,
     });
     await fs.unlink(req.file.path).catch(() => {});
+    // 图片说明扫描（触发路径①，用户 2026-09-19 定稿）：上传成功后**立即后台扫这一张**，
+    // 不阻塞上传响应、失败也绝不影响这张图入库（只写图库动态，客户端轮询得到）。
+    await loadSettings()
+      .then((settings) => describeImageInBackground(image, { settings }))
+      .catch(() => {});
     res.status(201).json(image);
+  }),
+);
+
+// 图片说明（用户 2026-09-19 定稿）：把图库的图"看"一遍，为每张图落一份结构化内容说明
+// （角色：穿着/发型/义体/携带道具/状态/视角；场景：空间/光线/色调/材质/尺度；道具：外观/材质/状态），
+// 写进图片记录本身（describe/describeAt/describeHash），供下游选用与对齐，不再只靠图名猜。
+// 进度与失败原因走 /api/images/describe/status 轮询（图库不属于任何任务，没有可挂的事件流）。
+app.get(
+  "/api/images/describe/status",
+  runHandler(async (_req, res) => {
+    res.json(describeScanStatus());
+  }),
+);
+
+// 图库面板「扫一遍」：默认跳过"已有说明且图没变"的图（幂等），不阻塞地后台跑 3 并发。
+app.post(
+  "/api/images/describe/scan",
+  runHandler(async (req, res) => {
+    const settings = await loadSettings();
+    const result = await startLibraryDescribeScan({
+      settings,
+      force: req.body?.force === true,
+      ids: Array.isArray(req.body?.ids) ? req.body.ids : null,
+    });
+    if (!result.ok) return res.status(409).json(result);
+    res.json(result);
+  }),
+);
+
+// 单张「重新扫描」（卡片按钮）：显式动作＝默认强制重扫；confirmed 的图也允许（这是唯一被允许的覆盖途径）。
+app.post(
+  "/api/images/:id/describe",
+  runHandler(async (req, res) => {
+    const images = await listImages();
+    const image = images.find((item) => String(item.id) === String(req.params.id));
+    if (!image) return res.status(404).json({ error: "图片不存在" });
+    const settings = await loadSettings();
+    const force = req.body?.force !== false;
+    const outcome = await describeOneImage({ image, settings, force });
+    if (outcome.skipped) {
+      return res.json({ ok: true, skipped: true, confirmed: Boolean(outcome.confirmed), image });
+    }
+    if (!outcome.ok) return res.status(400).json({ ok: false, error: outcome.error });
+    const saved = await setImageDescribe(image.id, outcome.describe, { hash: outcome.hash, force: true });
+    res.json({ ok: true, image: saved });
   }),
 );
 
@@ -444,6 +500,11 @@ app.patch(
     const allowed = {};
     if (typeof req.body.label === "string") allowed.label = req.body.label;
     if (typeof req.body.kind === "string") allowed.kind = req.body.kind;
+    // 第二期：资产提示词可编辑。promptOverride 传字符串=保存自定义；传 null/空串=恢复默认（清空）
+    if (req.body.promptOverride !== undefined) {
+      const value = req.body.promptOverride;
+      allowed.promptOverride = typeof value === "string" && value.trim() ? value.trim() : "";
+    }
     res.json(await updateImage(req.params.id, allowed));
   }),
 );
@@ -455,114 +516,19 @@ app.delete(
   }),
 );
 
+// 人工确认（用户 2026-09-18 定稿）：确认后这张图**锁定**——不可修改、不可删除/弃用，
+// 且场景图补全等程序路径不得再用新生成的图覆盖它。取消确认是显式动作，走 /unconfirm。
 app.post(
-  "/api/images/:id/reblock",
+  "/api/images/:id/confirm",
   runHandler(async (req, res) => {
-    const images = await listImages();
-    const source = images.find((image) => image.id === req.params.id);
-    if (!source || source.kind !== "position") throw new Error("位置关系图不存在");
-    if (!source.blockingLayout) {
-      throw new Error("该位置图由旧版流程生成（无布局数据），无法编辑——请删除后重跑任务，新版会带可编辑布局");
-    }
-    const settings = await loadSettings();
-    const sceneImage = source.blockingSceneImageId
-      ? images.find((image) => image.id === source.blockingSceneImageId)
-      : null;
-    if (!sceneImage) throw new Error("找不到该位置图关联的场景底图，无法重新合成");
-    const placedRefs = String(source.blockingRefLabels || "")
-      .split(";")
-      .filter(Boolean)
-      .map((pair) => {
-        const eq = pair.indexOf("=");
-        if (eq <= 0) return null;
-        const name = pair.slice(0, eq).trim();
-        const label = pair.slice(eq + 1).trim();
-        const image = images.find(
-          (item) => item.kind === "character" && String(item.label || "").trim() === label,
-        );
-        return image ? { name, image } : null;
-      })
-      .filter(Boolean);
-    const layout = constrainDoorLayout(
-      normalizeBlockingLayout(req.body?.layout, placedRefs.map((item) => item.name)),
-    );
-    if (!layout) throw new Error("布局数据无效：需要至少一个人物及其坐标");
-    if (layout.missing.length) {
-      throw new Error(`布局缺少人物：${layout.missing.join("、")}（开场人物必须全部在场）`);
-    }
-    const fingerprint = blockingFingerprint(layout, sceneImage.id);
-    const tmpDir = await ensureTempDir(path.join(DATA_DIR, "tmp"));
-    const annotatedPath = tempAnnotatedPath(tmpDir, fingerprint);
-    await renderAnnotatedBase({
-      scenePath: path.join(UPLOADS_DIR, sceneImage.filename),
-      layout,
-      outputPath: annotatedPath,
-      minimal: true,
-    });
-    const visionReady = Boolean(settings.llm?.visionEnabled);
-    const labelBase = String(source.label || "").replace(/（校验未过）$/, "").trim();
-    const pseudoJob = {
-      id: `reblock_${Date.now().toString(36)}`,
-      settings,
-      images: [],
-      options: { engine: "real" },
-      controller: { signal: null },
-      events: [],
-      listeners: new Set(),
-    };
-    const waitingJob = manager.findPositionConfirmJob(labelBase);
-    const onEvent = waitingJob
-      ? (message) => manager.addEvent(waitingJob, "opening_frame", `[布局重合成] ${message}`)
-      : () => {};
-    if (waitingJob) {
-      manager.addEvent(
-        waitingJob,
-        "opening_frame",
-        "已收到布局编辑，开始重新合成位置图（双轨：图片编辑+H3抽帧，约 10-30 分钟），期间任务日志会实时显示进度",
-      );
-    }
-    const synthesis = await manager.runPositionPipeline(pseudoJob, {
-      settings,
-      sceneName: labelBase.replace(/^位置关系·/, ""),
-      sceneImage,
-      placedRefs,
-      layoutBrief: layoutToText(layout),
-      layoutChecks: [],
-      layout,
-      visionReady,
-      onEvent,
-    });
-    const annotatedImage = await addImage({
-      filePath: annotatedPath,
-      originalName: `blocking_${Date.now()}.png`,
-      label: `站位标注·${labelBase.replace(/^位置关系·/, "")}`,
-      kind: "blocking",
-      extra: { note: "合成位置图的标注底图：人物站位/朝向标记画在场景底图上，仅供查看，不作为生成参考" },
-    });
-    const image = await addImage({
-      filePath: synthesis.imagePath,
-      originalName: `position_${Date.now()}.png`,
-      label: synthesis.passed ? labelBase : `${labelBase}（校验未过）`,
-      kind: "position",
-      extra: {
-        blockingLayout: layout,
-        blockingFingerprint: fingerprint,
-        blockingSceneImageId: sceneImage.id,
-        blockingRefLabels: source.blockingRefLabels,
-        blockingAnnotatedImageId: annotatedImage.id,
-        blockingLayoutV: 2,
-      },
-    });
-    await removeImage(source.id);
-    if (waitingJob) {
-      manager.refreshPositionConfirmContext(waitingJob, {
-        image,
-        passed: synthesis.passed,
-        issues: synthesis.verify?.issues || "",
-        attempts: 1,
-      });
-    }
-    res.json({ image, blockingAnnotatedImage: annotatedImage, passed: synthesis.passed, issues: synthesis.verify?.issues || "" });
+    res.json(await confirmImage(req.params.id));
+  }),
+);
+
+app.post(
+  "/api/images/:id/unconfirm",
+  runHandler(async (req, res) => {
+    res.json(await unconfirmImage(req.params.id));
   }),
 );
 
@@ -663,6 +629,9 @@ app.post(
         originalName: `${type}_${Date.now()}${ext}`,
         label: safeLabel,
         kind: imageKind,
+        // 这是生图工作流的产出，必须显式标 generated：addImage 的默认值是 upload（留给上传接口），
+        // 漏了这一行就会把 AI 生成的图标成"人工提供的图"，位置图/起始帧那条"人工图不可修改"的判据会误伤。
+        source: "generated",
       });
     }
     res.status(201).json({ ...result, image });
@@ -706,6 +675,47 @@ app.post(
   }),
 );
 
+// /api/reenrich 与 /api/expand 这两个**手动入口**原先完全没有任务上下文：拿不到
+// job.registries.sceneRegistry，于是空间类型只能按最保守一类判（把室外/大空间段当成室内小空间，
+// 禁远景、禁鸟瞰）——错误降级比不判还糟（用户定稿 2026-09-15）。这里把上下文补齐：
+// ①入参带 jobId、能定位到任务 → 从任务里读该段所属场景卡的 space，照常判空间类型与 §9 红线；
+// ②拿不到 jobId、或任务里根本没有场景卡 → **跳过**空间类型判定与依赖它的红线检查（不猜、也不按
+//   最保守一类判），并在返回体里用 spaceTypeSkipped + 一句原因明确标出来，让调用方知道这次没做这项。
+// R2/R3 的提示（在任务里走 onNotice 打日志）在这两个接口下没有日志去处，一并收进 notices 返回。
+function resolveEnrichSpaceContext(req, manager) {
+  const jobId = String(req.body?.jobId || req.query?.jobId || "").trim();
+  const job = jobId ? manager.get(jobId) : null;
+  const sceneSpaces = job?.registries?.sceneRegistry?.scenes || [];
+  const notices = [];
+  const skipped = sceneSpaces.length === 0;
+  const skipReason = skipped
+    ? jobId
+      ? `任务 ${jobId} 里还没有场景卡（A4 场景清单），本次跳过空间类型判定与 §9 物理红线检查`
+      : "本次请求没有任务上下文（未传 jobId），跳过空间类型判定与 §9 物理红线检查——按最保守一类硬判会把室外/大空间段的大远景、鸟瞰降级掉，比不判更糟"
+    : "";
+  if (skipped) notices.push(`空间类型未判定：${skipReason}`);
+  return {
+    sceneSpaces,
+    // 场景清单（A13 段级场景边界四字段逐字取名的来源，用户 2026-09-17 定稿）：同样来自任务上下文，
+    // 拿不到就为空——那次 A13 的四个字段会退回本段 scene（不猜、也不编场景名）。
+    sceneNames: sceneSpaces.map((card) => card?.name),
+    // 参考图清单的程序推导（A13 R1）要读注册表（场景基准图/角色参考图/道具参考图）与旧口径道具表：
+    // 手动入口没有任务上下文时它们为空，那次推导就只保留段上已挂的位置图/过渡图——不清空、也不造 id。
+    registries: job?.registries || {},
+    props: job?.props || [],
+    // 参考图真实预算（A13 的多角色超额预警要用）：跟 registries 一样来自任务上下文，
+    // 拿不到就传 0，由 enrichSegments 退回出厂默认值（9）。
+    maxRefImages: Number(job?.options?.maxRefImages) || 0,
+    notices,
+    report: {
+      spaceTypeSkipped: skipped,
+      ...(skipped ? { spaceTypeSkipReason: skipReason } : {}),
+      // 提示数组按引用带出：enrichSegments 跑完后里面已经有 R2/R3 的内容
+      notices,
+    },
+  };
+}
+
 app.post(
   "/api/reenrich",
   runHandler(async (req, res) => {
@@ -733,6 +743,8 @@ app.post(
       res.json({ segments: resolvedSegments, count: resolvedSegments.length, notes: extractedStory.notes });
       return;
     }
+    // 手动入口没有任务上下文，只能靠调用方给的 jobId 反查场景卡；查不到就不判空间类型（见 helper）。
+    const spaceContext = resolveEnrichSpaceContext(req, manager);
     const enriched = await manager.enrichSegments({
       segments: resolvedSegments,
       story: cleanStory,
@@ -740,8 +752,21 @@ app.post(
       images: resolvedImages,
       settings,
       duration: Number(defaultDuration) || 10,
+      sceneSpaces: spaceContext.sceneSpaces,
+      sceneNames: spaceContext.sceneNames,
+      registries: spaceContext.registries,
+      props: spaceContext.props,
+      maxRefImages: spaceContext.maxRefImages,
+      // R2/R3 的提示平时走 onNotice 打任务日志，这两个手动接口没有日志去处 → 收下来回给调用方，
+      // 不静默吞掉（用户定稿 2026-09-15）。
+      onNotice: (message) => spaceContext.notices.push(message),
     });
-    res.json({ segments: enriched, count: enriched.length, notes: extractedStory.notes });
+    res.json({
+      segments: enriched,
+      count: enriched.length,
+      notes: extractedStory.notes,
+      ...spaceContext.report,
+    });
   }),
 );
 
@@ -765,13 +790,18 @@ app.post(
     const hasUnitRanges = resolvedSegments.every(
       (segment) => Number(segment.startUnit) > 0,
     );
+    // 这个接口的分段来自请求体、没有任务上下文，拿不到场次区间；补缺段只能退回邻居场景名（标「补缺」）
     let repairedSegments = hasUnitRanges
-      ? manager.repairSegmentCoverage(resolvedSegments, cleanStory)
+      ? manager.repairSegmentCoverage(resolvedSegments, cleanStory, [])
       : resolvedSegments;
+    // 场景卡上下文：带 jobId 时从任务里读（空间类型照常判 + 跑 §9 红线），读不到就整项跳过并标明。
+    const spaceContext = resolveEnrichSpaceContext(req, manager);
     const fillSegments = repairedSegments.filter(
       (segment) => {
         const freeCamera = isFreeCameraMode(
           segment.globalNotes || notes || extractedStory.notes,
+          // 全片镜头语言也是自由运镜判据；spaceContext.registries 来自 jobId→job（见 helper）。
+          spaceContext.registries?.visualBible?.cameraLanguage || "",
         );
         return (
           segment.needsReenrich ||
@@ -799,6 +829,12 @@ app.post(
           settings,
           duration: Number(defaultDuration),
           checkContentFit: false,
+          sceneSpaces: spaceContext.sceneSpaces,
+      sceneNames: spaceContext.sceneNames,
+          registries: spaceContext.registries,
+          props: spaceContext.props,
+          maxRefImages: spaceContext.maxRefImages,
+          onNotice: (message) => spaceContext.notices.push(message),
         }),
       );
       const enrichedById = new Map(enrichedFills.map((segment) => [segment.id, segment]));
@@ -821,6 +857,8 @@ app.post(
       (segment) => {
         const freeCamera = isFreeCameraMode(
           segment.globalNotes || notes || extractedStory.notes,
+          // 与上面 fillSegments 同一判据、同一取法（spaceContext 见本接口开头的 helper 调用）。
+          spaceContext.registries?.visualBible?.cameraLanguage || "",
         );
         return (
           (!freeCamera &&
@@ -847,6 +885,12 @@ app.post(
           images: images || (await listImages()),
           settings,
           duration: Number(defaultDuration),
+          sceneSpaces: spaceContext.sceneSpaces,
+      sceneNames: spaceContext.sceneNames,
+          registries: spaceContext.registries,
+          props: spaceContext.props,
+          maxRefImages: spaceContext.maxRefImages,
+          onNotice: (message) => spaceContext.notices.push(message),
         }),
       );
       const enrichedById = new Map(enrichedSplit.map((segment) => [segment.id, segment]));
@@ -854,7 +898,13 @@ app.post(
         (segment) => enrichedById.get(segment.id) || segment,
       );
     }
-    res.json({ segments: finalSegments, count: finalSegments.length });
+    // spaceTypeSkipped / notices 一并回给调用方：这次没做空间类型判定、以及 R2/R3 报了什么，
+    // 都要让调用方看得见（这两个接口没有任务日志可写）。
+    res.json({
+      segments: finalSegments,
+      count: finalSegments.length,
+      ...spaceContext.report,
+    });
   }),
 );
 
@@ -965,6 +1015,12 @@ app.post(
         demoMode: Boolean(demoMode),
         images: images || [],
         segmentIds,
+        // 全片镜头语言（visualBible.cameraLanguage）也是自由运镜的判据：本接口的 segments/notes 来自
+        // 请求体、作用域里没有 job，所以复用 resolveEnrichSpaceContext 的 jobId→job→registries 这条
+        // 与 /api/reenrich、/api/expand 完全同源的取法（传了 jobId 才取得到，取不到就是空串，
+        // 判定退回改动前口径）。不这样做的话，"通篇写了运镜主轴"的任务在机位自检里仍会被当成固定机位。
+        cameraLanguage:
+          resolveEnrichSpaceContext(req, manager).registries?.visualBible?.cameraLanguage || "",
       }),
     );
     const cameraPositions = result.cameraPositions || [];
@@ -1055,6 +1111,8 @@ app.post(
       useRefVideo,
       singleSegment,
       fullAuto,
+      castText,
+      styleGuide,
     } = req.body;
     if (hqFrom) {
       const hqJob = await manager.createHqJob(hqFrom);
@@ -1079,6 +1137,12 @@ app.post(
       useRefVideo,
       singleSegment,
       fullAuto,
+      // 角色表原文直接带上：由 A2 阶段开头的「演员统筹」用模型读成结构化 cast
+      // （正则解析对自由写法太脆，早就不用它了）
+      castText: String(castText || ""),
+      // 风格总纲（用户显式指定的全片视觉/世界观指导，如"赛博朋克，全员义体化"）：
+      // 作为最高优先级依据注入 A0，优先级高于模型从原文的自行推断
+      styleGuide: String(styleGuide || ""),
     });
     res.status(202).json({ id: job.id, status: "queued" });
     manager.run(job);
@@ -1101,10 +1165,54 @@ app.get(
   }),
 );
 
+// 一键打包下载已生成视频（GET 免密钥，浏览模式可用）：store 模式流式 zip，不占内存。
+app.get(
+  "/api/jobs/:id/download",
+  runHandler(async (req, res) => {
+    const job = manager.get(req.params.id);
+    if (!job) return res.status(404).json({ error: "任务不存在" });
+    const results = (job.results || []).filter((r) => r.videoPath);
+    // 按段号排序、去重（同段重试只保留最后一次）
+    const bySeg = new Map();
+    for (const r of results) bySeg.set(Number(r.segmentIndex) || 0, r);
+    const sorted = [...bySeg.entries()].sort((a, b) => a[0] - b[0]);
+    const entries = [];
+    for (const [segIdx, r] of sorted) {
+      try {
+        await fs.access(r.videoPath);
+      } catch {
+        continue;
+      }
+      const ext = path.extname(r.videoPath) || ".mp4";
+      const title = String(r.segment?.title || r.outputBaseName || "").slice(0, 30).replace(/[\\/:*?"<>|]/g, "_");
+      entries.push({
+        name: `第${String(segIdx + 1).padStart(2, "0")}段_${title}${ext}`,
+        filePath: r.videoPath,
+      });
+    }
+    if (!entries.length) return res.status(404).json({ error: "该任务还没有已生成的视频" });
+    res.setHeader("Content-Type", "application/zip");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="videos.zip"; filename*=UTF-8''${encodeURIComponent(`${job.id}_${entries.length}段成片.zip`)}`,
+    );
+    await streamZip(res, entries);
+  }),
+);
+
 app.post(
   "/api/jobs/:id/cancel",
   runHandler(async (req, res) => {
     res.json({ ok: manager.cancel(req.params.id) });
+  }),
+);
+
+app.post(
+  "/api/jobs/:id/resume",
+  runHandler(async (req, res) => {
+    const ok = manager.resume(req.params.id);
+    if (!ok) return res.status(409).json({ ok: false, error: "任务不存在或当前状态不可恢复" });
+    res.json({ ok: true });
   }),
 );
 
@@ -1116,9 +1224,9 @@ app.post(
 );
 
 app.post(
-  "/api/jobs/:id/white-membrane-confirm",
+  "/api/jobs/:id/transition-confirm",
   runHandler(async (req, res) => {
-    res.json(await manager.resolveWhiteMembraneConfirm(req.params.id, req.body || {}));
+    res.json(await manager.resolveTransitionConfirm(req.params.id, req.body || {}));
   }),
 );
 
@@ -1129,6 +1237,81 @@ app.post(
   }),
 );
 
+// 缺失资产清单（每次现算不落库）：[{name, kind, appearance, suggestedPrompt, segmentCount?}]
+app.get(
+  "/api/jobs/:id/missing-assets",
+  runHandler(async (req, res) => {
+    const job = manager.get(req.params.id);
+    if (!job) return res.status(404).json({ error: "任务不存在" });
+    res.json(await manager.missingAssetsFor(job));
+  }),
+);
+
+// 单条资产生成（异步）：body {name, kind:"character"|"scene"|"prop", prompt?}，进度走事件流
+app.post(
+  "/api/jobs/:id/generate-asset",
+  runHandler(async (req, res) => {
+    res.json(manager.generateAssetAsync(req.params.id, req.body || {}));
+  }),
+);
+
+// —— 多Agent流水线：注册表读写 + 流水线状态（期0基础设施）——
+// 读全部注册表（缺的省略；旧任务自动兜底推导）
+app.get(
+  "/api/jobs/:id/registries",
+  runHandler(async (req, res) => {
+    const registries = await manager.getRegistries(req.params.id);
+    if (!registries) return res.status(404).json({ error: "任务不存在" });
+    res.json({ ok: true, registries });
+  }),
+);
+
+// 读单个注册表
+app.get(
+  "/api/jobs/:id/registries/:kind",
+  runHandler(async (req, res) => {
+    const data = await manager.getRegistry(req.params.id, req.params.kind);
+    if (data === null) return res.status(404).json({ error: "任务或注册表不存在" });
+    res.json({ ok: true, kind: req.params.kind, data });
+  }),
+);
+
+// 写单个注册表（人工审核节点编辑）：body = 注册表内容；默认视为人工确认
+app.put(
+  "/api/jobs/:id/registries/:kind",
+  runHandler(async (req, res) => {
+    const data = await manager.setRegistry(req.params.id, req.params.kind, req.body || {}, {
+      humanConfirmed: req.body?.humanConfirmed !== false,
+    });
+    res.json({ ok: true, kind: req.params.kind, data });
+  }),
+);
+
+// 流水线 DAG 状态（期1可视化消费）
+app.get(
+  "/api/jobs/:id/pipeline",
+  runHandler(async (req, res) => {
+    const job = manager.get(req.params.id);
+    if (!job) return res.status(404).json({ error: "任务不存在" });
+    res.json({ ok: true, pipeline: job.pipeline || { stages: {} } });
+  }),
+);
+
+// 人工放行审核门：标记阶段 approved（编排器下次调度时恢复为 done 并放行下游）
+app.post(
+  "/api/jobs/:id/pipeline/:stage/approve",
+  runHandler(async (req, res) => {
+    const job = manager.get(req.params.id);
+    if (!job) return res.status(404).json({ error: "任务不存在" });
+    const ok = approveStage(job, req.params.stage);
+    if (!ok) throw new Error("该任务没有此阶段的状态记录");
+    manager.schedulePersist(job);
+    res.json({ ok: true, stage: req.params.stage });
+  }),
+);
+
+
+
 app.post(
   "/api/dialogue-attribute",
   runHandler(async (req, res) => {
@@ -1138,87 +1321,6 @@ app.post(
       settings,
     );
     res.json({ ok: true, segments: result.segments, summary: result.summary });
-  }),
-);
-
-app.post(
-  "/api/camera-preview",
-  runHandler(async (req, res) => {
-    const segment = req.body?.segment;
-    if (!segment || typeof segment !== "object") throw new Error("缺少分段数据");
-    const settings = await loadSettings();
-    const plan = await describeCameraPlan({
-      settings,
-      segment,
-      layout: req.body?.layout || null,
-      signal: null,
-    });
-    res.json({ ok: true, plan });
-  }),
-);
-
-const cameraVideoUpload = multer({
-  storage: multer.diskStorage({
-    destination: async (req, file, callback) => {
-      await fs.mkdir(tmpDir, { recursive: true });
-      callback(null, tmpDir);
-    },
-    filename: (req, file, callback) => {
-      const safeName = file.originalname.replace(/[^\w.\u4e00-\u9fff-]/g, "_");
-      callback(null, `${Date.now()}_${safeName}`);
-    },
-  }),
-  limits: { fileSize: 200 * 1024 * 1024 },
-});
-
-function cameraRefSegIndex(value) {
-  const index = Number(value);
-  if (!Number.isInteger(index) || index < 0 || index > 199) throw new Error("分段序号无效");
-  return index;
-}
-
-app.post(
-  "/api/jobs/:id/camera-ref/:segIndex",
-  cameraVideoUpload.single("video"),
-  runHandler(async (req, res) => {
-    const segIndex = cameraRefSegIndex(req.params.segIndex);
-    const jobDir = path.join(JOBS_DIR, req.params.id);
-    await fs.access(path.join(jobDir, "job.json")).catch(() => {
-      throw new Error("任务不存在或已删除");
-    });
-    let saved = null;
-    if (req.file) {
-      const ext = path.extname(req.file.originalname).toLowerCase();
-      if (![".mp4", ".webm", ".mov", ".avi", ".mkv"].includes(ext)) {
-        throw new Error(`不支持的预演视频格式：${ext || "(无扩展名)"}`);
-      }
-      const fileName = `${CAMERA_REF_FILE_PREFIX}_${String(segIndex + 1).padStart(2, "0")}${ext}`;
-      await fs.mkdir(jobDir, { recursive: true });
-      await fs.copyFile(req.file.path, path.join(jobDir, fileName));
-      await fs.unlink(req.file.path).catch(() => {});
-      // 清掉其它扩展名的旧预演文件，保证高清直出只拿到最新一份。
-      for (const other of [".mp4", ".webm", ".mov", ".avi", ".mkv"]) {
-        if (other === ext) continue;
-        await fs.unlink(path.join(jobDir, `${CAMERA_REF_FILE_PREFIX}_${String(segIndex + 1).padStart(2, "0")}${other}`)).catch(() => {});
-      }
-      saved = fileName;
-    }
-    if (req.body?.plan) {
-      try {
-        const plan = JSON.parse(req.body.plan);
-        if (plan && typeof plan === "object") {
-          await fs.mkdir(jobDir, { recursive: true });
-          await fs.writeFile(
-            path.join(jobDir, `camera_plan_${String(segIndex + 1).padStart(2, "0")}.json`),
-            JSON.stringify(plan, null, 2),
-            "utf8",
-          );
-        }
-      } catch {
-        // plan 不是合法 JSON 时只保存视频，不阻断。
-      }
-    }
-    res.json({ ok: true, fileName: saved });
   }),
 );
 
@@ -1353,33 +1455,6 @@ app.post(
   }),
 );
 
-app.get(
-  "/api/jobs/:id/camera-plan/:segIndex",
-  runHandler(async (req, res) => {
-    const segIndex = cameraRefSegIndex(req.params.segIndex);
-    const jobDir = path.join(JOBS_DIR, req.params.id);
-    const planFile = path.join(jobDir, `camera_plan_${String(segIndex + 1).padStart(2, "0")}.json`);
-    let plan = null;
-    try {
-      plan = JSON.parse(await fs.readFile(planFile, "utf8"));
-    } catch {
-      plan = null;
-    }
-    let refFile = null;
-    for (const ext of [".mp4", ".webm", ".mov", ".avi", ".mkv"]) {
-      const candidate = path.join(jobDir, `${CAMERA_REF_FILE_PREFIX}_${String(segIndex + 1).padStart(2, "0")}${ext}`);
-      try {
-        await fs.access(candidate);
-        refFile = path.basename(candidate);
-        break;
-      } catch {
-        // 该扩展名无预演视频。
-      }
-    }
-    res.json({ ok: true, plan, refFile });
-  }),
-);
-
 app.delete(
   "/api/jobs/:id",
   runHandler(async (req, res) => {
@@ -1394,6 +1469,32 @@ app.get("/api/jobs/:id/events", (req, res) => {
   const ok = manager.subscribe(req.params.id, res);
   if (!ok) res.status(404).json({ error: "任务不存在" });
 });
+
+// 团队对话线（**只读**，客户端窗口用）：?sinceId= 只取该条之后的新消息（增量），?limit= 只取最后 N 条。
+// 只读是刻意的：发言由流程内部写（交接打回/会签/会诊），客户端不给写接口，避免绕过验收机制说话。
+app.get(
+  "/api/jobs/:id/dialogue",
+  runHandler(async (req, res) => {
+    const job = manager.get(req.params.id);
+    if (!job) return res.status(404).json({ error: "任务不存在" });
+    const messages = await manager.readDialogueLines(job, {
+      sinceId: req.query.sinceId,
+      limit: req.query.limit,
+    });
+    res.json({ ok: true, messages });
+  }),
+);
+
+// 团队身份对照表（**只读**）：编号/岗位/职责/权限/谁能审谁。
+// 单一来源是 lib/agentIdentity.js —— 注入给各 Agent 的对照表与这里返回的是同一份，不会两套口径。
+app.get(
+  "/api/jobs/:id/identity",
+  runHandler(async (req, res) => {
+    const job = manager.get(req.params.id);
+    if (!job) return res.status(404).json({ error: "任务不存在" });
+    res.json({ ok: true, identities: identityTableJson() });
+  }),
+);
 
 // 总控 Agent：读取任务级对话/指令/求助记录（惰性——无记录时返回空状态）
 app.get(
@@ -1436,6 +1537,9 @@ app.post(
         promptBody: job.currentPrompt || "",
       },
       onEvent: (m) => manager.addEvent(job, "agent", `【总控】${m}`),
+      // 流式：内容/思考增量瞬态推给所有订阅端（不进日志、不落盘）
+      onStream: (piece) => manager.emitEphemeral(job, "agent_stream", piece),
+      persist: (j) => manager.schedulePersist(j),
     });
     res.json({ ok: true, ...result });
   }),

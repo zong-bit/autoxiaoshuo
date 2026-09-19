@@ -3,11 +3,28 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-export const DATA_DIR = path.join(__dirname, "..", "..", "data");
+// 数据目录默认 <repo>/data；AUTOXS_DATA_DIR 可覆盖它——冒烟测试（如 smoke_upload_kind.mjs）
+// 用它把上传入库落到临时目录，**绝不碰用户真实图库**（不改这条默认值，生产行为一字不变）。
+export const DATA_DIR = process.env.AUTOXS_DATA_DIR
+  ? path.resolve(process.env.AUTOXS_DATA_DIR)
+  : path.join(__dirname, "..", "..", "data");
 export const SETTINGS_PATH = path.join(DATA_DIR, "settings.json");
 export const IMAGES_PATH = path.join(DATA_DIR, "images.json");
 export const UPLOADS_DIR = path.join(DATA_DIR, "uploads");
 export const JOBS_DIR = path.join(DATA_DIR, "jobs");
+
+// ———— 总控上下文预算（**单一来源**）————
+// 用户定稿（投资人，2026-09）：「上下文设定为 64k，对那些 agent 应该足够了吧，55k 开始压缩，留点空间」。
+// 为什么做成导出常量而不是散落在各处的字面量：统计口径（agent.js 的 contextStats）、压缩阈值判定
+// （maybeRollSummary）、设置默认值三处必须同源，否则会出现"统计说没超、压缩说超了"的两套数字。
+export const CONTEXT_LIMIT_TOKENS = 64000; // 上下文上限（token）
+export const CONTEXT_COMPRESS_TOKENS = 55000; // 压缩触发线（token）——上限与它之间留 9k 余量给本轮新增内容
+// 字符↔token 换算口径：本任务的上下文以中文为主，OpenAI 兼容分词器对 1 个汉字约 1~2 token，
+// 取 1.5 作口径（偏保守：宁可提前压缩，也不等真实 token 超窗才动手）。历史实现全部按"字"统计，
+// 换算只在这里做一次，调用方继续按"字"工作。
+export const TOKENS_PER_CHAR = 1.5;
+export const tokenBudgetToChars = (tokens) => Math.floor(Number(tokens || 0) / TOKENS_PER_CHAR);
+export const charsToTokens = (chars) => Math.ceil(Number(chars || 0) * TOKENS_PER_CHAR);
 
 const DEFAULT_SETTINGS = {
   app: {
@@ -26,14 +43,33 @@ const DEFAULT_SETTINGS = {
     logicBackupModel: "",
     temperature: 0.7,
     maxTokens: 8192,
+    // API 格式：openai=OpenAI 兼容（/chat/completions）；anthropic=Anthropic Messages（/v1/messages）。
+    // Anthropic 格式把思考与正文做成不同事件类型，天然不会混（自建服务端关思考时的 parser bug 就绕开了）
+    apiFormat: "openai",
+    // 思考预算（token，仅 Anthropic 格式生效；0 或未填＝用后端默认 20000）。
+    // 实测 OMLX：budget 越小思考越短、越快出正文（200→317字思考/265tok；800→687字/471tok）。
+    // 自建服务端思考与正文共用 max_tokens，不给预算＝思考无上限，会把正文挤到一个字都写不出来。
+    thinkingBudgetTokens: 20000,
     timeoutMs: 1800000,
     disableThinking: true,
     mainReasoning: true,
     logicReasoning: false,
     logicBackupReasoning: false,
+    // 约束解码（可选）：把 JSON Schema 交给推理服务端，在**采样阶段**就屏蔽掉不合语法的 token。
+    // 非法 JSON 从"不太可能"变成"物理上不可能生成"（Outlines/XGrammar 的做法，vLLM 已内置），
+    // 于是"格式不对 → 重问一次"的整类消耗直接消失。
+    //   ""/off（默认）＝不挂任何字段，行为与改动前逐字节一致
+    //   vllm ＝ guided_json（vLLM v0.12 之前 / SGLang，兼容面最广）
+    //   structured_outputs ＝ vLLM v0.12+
+    //   openai ＝ response_format.json_schema
+    // 服务端不认这个字段时会自动去掉并重试一次（见 llm.js），不会把调用打挂。
+    structuredOutputs: "",
     visionEnabled: false,
     vision: { baseUrl: "", apiKey: "", model: "", detail: "" },
-    maxConcurrency: 6,
+    // 全局 LLM 并发上限。用户定稿（2026-09-15）：推理服务器 4 并发也扛得住，取 3 保险；
+    // 另外现在所有档位用的是同一个模型（只是开不开推理的区别），总控单独设置——
+    // 所以"不同模型不混跑"不再需要额外降并发。llm.js 的 lane 按这个值排队。
+    maxConcurrency: 3,
   },
   comfyui: {
     baseUrl: "http://127.0.0.1:8188",
@@ -57,12 +93,21 @@ const DEFAULT_SETTINGS = {
     autoGenerateMissingAssets: true,
     autoOpeningFrame: true,
     positionManualConfirm: true,
+    // 「允许无首帧继续」容错开关（默认 false＝**硬停**）：位置图拿不到时（ComfyUI 报错/超时、缺角色参考图
+    // 等必要素材、autoOpeningFrame 被关闭）默认硬停报警等人工处理——静默把首帧退化成场景图，等于把程序/
+    // 环境故障偷换成画面质量损失（人物站位、姿势、朝向、接触关系全丢），用户无从察觉。
+    // 判据与两种"没图"的区分（程序/环境侧 vs 人工驳回）见 job/openingFrameHelpers.js 的 openingFrameUnavailable。
+    allowNoOpeningFrame: false,
     hqCameraRef: true,
+    // 角色重锚定：治尾帧链式续写的角色漂移。off＝不干预；reanchor＝提示词强制
+    // 「起始帧只当站位/动作依据，人物长相一律以角色参考图为准替换（不管是否漂移）」；
+    // reanchor_whitemodel＝额外把起始帧当纯结构/姿态引导，完全忽略其色彩纹理。默认关，供逐段试验。
+    characterReanchor: "off",
     autoRepairTailFrame: false,
     validateTailFrame: true,
     validateProcess: true,
-    // 图片记忆：过程/尾帧校验时选出一张全景人物关系图（锚点）传给下一段稳定站位；
-    // 与 TRELLIS 3D 白膜建模链二选一，开启后自动跳过白膜（二者只能二选其一）
+    // 图片记忆：过程/尾帧校验时选出一张全景人物关系图（锚点）传给下一段稳定站位。
+    // （曾经与 TRELLIS 3D 白膜建模链互斥、开启后跳过白膜；白膜链已整体摘除，本开关只关图片记忆本身）
     relationAnchor: false,
     // 极速验证：先用极速工作流（独立验证模板＋极速参数）渲染验证版，vLLM 校验通过后
     // 再按正式档位（quality/upscale 等）重新生成正片；校验失败只重试极速验证，不浪费正式渲染。
@@ -76,6 +121,11 @@ const DEFAULT_SETTINGS = {
     // 验证节点：验证渲染固定提交到指定渲染节点（按节点名/主渲染节点），正片仍走场景链节点池；
     // 留空＝验证跟随当前链节点（与正片同一台机，串行）。
     validateWorker: "",
+    // 后台在途正片上限（草稿链允许领先几段正片）：到上限只等**最早一条**正片完成就继续发射，
+    // 不是等全部；设 1 等于完全串行。为什么要有上限：后段正片排到 ComfyUI 队尾，排队时间
+    // 顶到 waitForHistory 的 1 小时硬顶就成了"生成超时"整段白跑；默认 3 是"草稿够连贯"与
+    // "队列不积压"之间的平衡点（正片产能本就低于草稿：4 步草稿 vs 完整采样正片）。
+    maxInflightFinals: 3,
     technicalQc: true,
     pipeline: "minimal",
     useRefVideo: false,
@@ -104,7 +154,11 @@ const DEFAULT_SETTINGS = {
     timeoutMs: 120000,
     dialogueRetention: 6, // 对话原文保留轮数（1轮＝一问一答），更早的压进摘要
     summaryMaxChars: 4000, // 滚动摘要字数上限
-    maxContextChars: 12000, // 最大上下文窗口（摘要+原文总字数），超限自动压缩
+    // 上下文预算：口径见文件头 CONTEXT_* 常量（上限 64k token / 55k 触发压缩）。
+    // 这里保留"字"为单位的字段名——前端设置面板与运行面板仍按「千字」读写它，改字段名会打穿只读侧。
+    // 值一律由 token 口径推导；64k 是硬上限，配置里存的历史值（如 100000 字）会被**封顶**，只能往下调。
+    maxContextChars: tokenBudgetToChars(CONTEXT_LIMIT_TOKENS), // ≈ 42.6k 字（＝64k token）
+    compressAtChars: tokenBudgetToChars(CONTEXT_COMPRESS_TOKENS), // ≈ 36.6k 字（＝55k token，到它就压缩）
     directivesMaxChars: 1200, // 注入下游的指令块字数上限
     maxImages: 4, // 每次对话/求助最多带图数
     consultOnFallback: true, // 两个卡壳点是否自动求助总控

@@ -1,0 +1,12 @@
+function propCheckBlock(job, segment) {
+  if (job?.settings?.qc?.propCheck === false) return "";
+  const props = Array.isArray(job?.props) ? job.props : [];
+  if (!props.length) return "";
+  const segText = `${segment?.storyText || ""} ${segment?.summary || ""} ${(segment?.dialogueLines || []).join(" ")}`;
+  const hit = props.filter((p) => p.recurring === true && p.name && segText.includes(String(p.name)));
+  if (!hit.length) return "";
+  return `
+
+【道具核对】本段剧情出现以下反复出现的关键道具，请逐项核对画面中道具的形状、颜色、材质是否与描述一致。任何一项发生突变（例如火把变成金属棍、玉佩变成戒指、颜色/形状明显改变）时 ok=false，issues 写明是哪个道具、大约第几张图/几秒处突变：
+${hit.map((p) => `- ${p.name}：${String(p.description || "").slice(0, 120)}`).join("\n")}`;
+}

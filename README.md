@@ -1,11 +1,20 @@
 # MiniMax H3 连续剧情工作台
 
-把 MiniMax H3 视频工作流转成网页端应用：上传参考图 → 自动分段 → 导演细化 → 连续生成 → 尾帧校验与修复，并内置角色/场景自动生图与 **TRELLIS.2 3D 白膜资产管线**（场景单图重建、人物多视图重建、角色骨骼动作绑定、3D 查看/删除、白膜确认门）。
+把 MiniMax H3 视频工作流转成客户端应用：上传参考图 → 自动分段 → 导演细化 → 连续生成 → 尾帧校验与修复，并内置角色/场景自动生图与 **TRELLIS.2 3D 白膜资产管线**（场景单图重建、人物多视图重建、角色骨骼动作绑定、3D 查看/删除、白膜确认门）。
+
+> **前端路线（2026-09 定稿）：Flutter 桌面版为主，React web 版冻结。** 日常使用请走 `client_flutter/`（见 [Flutter 桌面客户端](#flutter-桌面客户端)）；`src/` 下的 React 版保留但不再迭代。
+
+**当前版本：0.5.0**（`client_flutter/pubspec.yaml` `0.5.0+1`、`client_flutter/installer.iss` `MyAppVersion "0.5.0"`）。
+安装包：`client_flutter/installer_output/H3剧情工作台_Setup_0.5.0.exe`（打包命令见 [版本与打包](#版本与打包)）。
 
 ## 目录
 
 - [主要功能](#主要功能)
 - [系统架构](#系统架构)
+- [多 Agent 流水线](#多-agent-流水线)
+- [Flutter 桌面客户端](#flutter-桌面客户端)
+- [版本与打包](#版本与打包)
+- [最近变更（2026-09-18 ~ 09-19）](#最近变更2026-09-18--09-19)
 - [快速开始](#快速开始)
 - [使用步骤](#使用步骤)
 - [LLM 与模型配置](#llm-与模型配置)
@@ -94,9 +103,167 @@
 - TRELLIS 服务地址在「运行设置 → TRELLIS 白膜重建服务地址」配置（4080 上填 3080Ti 的 Tailscale IP:8288）。
 - 视频渲染主节点 :8188、图片节点 :8000 均可配置；多台视频节点可并发渲染不同场景的片段。
 
+## 多 Agent 流水线
+
+把"做一部短片"拆成一组各司其职的角色：每个角色只产出自己那一份**注册表**，下游按注册表接活（不重新发明）；关键交接处有**验收门**，不合格按责任角色**打回重做**（带缺陷清单），反复不过走内部会诊，只有团队解决不了才升级。
+
+### 编号规范（2026-09-11 定稿）
+
+**创作用 A、工序用 P**：
+
+- **A#＝有"职位"的创作 Agent**：A0 风格指导、A1 故事分析、A2 选角、A3 道具、A4 场景、A5 编剧、A6 转场、A7 声音、A8 分段、A9 图片提示词、A10 视频提示词
+- 由角色亲自做的整理工作：**A11 场记**（场记定界）、**A12 台词归属**、**A13 导演细化**
+- **P#＝程序化制作工序**（不是"人"）：P1 场景图补全、P2 缺失资产出图、P3 转场落地·过渡图、P4 开场帧·位置图、P5 视频渲染、P6 画面校验、P7 正片渲染·尾帧修复、P8 全链路终检
+- **参考图两条前置**（2026-09-19 新增，跑在 A1 骨架之后、A2/A0 之前）：**P-1 图片说明扫描**（`imageDescribe`，看图写结构化说明）、**P0 参考图归属判定**（`imageBindings`，判定每张上传图是谁的）——详见 [图片说明扫描 P-1 与参考图归属 P0](#图片说明扫描-p-1-与参考图归属-p0)
+- 「开拍前会签（导演）」是总负责，不编号
+
+> 画布节点名与后端日志标题分处两地（客户端 `client_flutter/lib/panels/pipeline/stage_meta.dart`、后端 `server/lib/job/orchestrationPrep.js` 等），**改一处必须同步另一处**。
+
+### 阶段 id 一览（与 `job.pipeline.stages` 的键、后端日志标题同名）
+
+| 阶段 id | 标题 | 组 | 说明 |
+|---|---|---|---|
+| `skeleton` | 故事分析师 A1 | 导演组 | 叙事骨架 |
+| `imageDescribe` | P-1 图片说明扫描 | 编排内 | 看图写结构化说明（**未上画布**） |
+| `imageBindings` | P0 参考图归属判定 | 编排内 | 图 ↔ 实体绑定表（**未上画布**） |
+| `sceneBoundary` | 场记 A11 | 编剧组 | 场记定界（A8 前置子步骤，**刻意不上画布**） |
+| `script` | 编剧 A5 | 编剧组 | 标准剧本（与定界并行） |
+| `segment` | 分段工程师 A8 | 编剧组 | 薄分段（容量约束在此） |
+| `dialogue` | 台词归属 A12 | 编剧组 | 说话人/口型分类 |
+| `enrich` | 导演细化 A13 | 编剧组 | 镜头/表演/画面工艺 |
+| `style` | 风格指导 A0 | 导演组 | 风格圣经（跑在 A2/A3/A4 之前） |
+| `characters` | 选角指导 A2 | 美术组 | 角色注册表 |
+| `props` | 道具师 A3 | 美术组 | 道具注册表 |
+| `scenes` | 场景设计师 A4 | 美术组 | 场景注册表 |
+| `sceneImages` | 场景图补全 P1 | 美术组 | 含场景地图·世界位置/顺序图 |
+| `assets` | 缺失资产出图 P2 | 美术组 | 走 ComfyUI 生图 |
+| `transitions` | 转场指导 A6 | 现场组 | 转场注册表 |
+| `transition` | 转场落地·过渡图 P3 | 现场组 | 图级复核 + 过渡图 |
+| `sound` | 声音设计师 A7 | 现场组 | 声线描述/绑定 |
+| `position` | 开场帧·位置图 P4 | 现场组 | 位置图合成 |
+| `imagePrompts` | 图片提示词师 A9 | 提示词组 | 缺图条目提示词 |
+| `videoPrompts` | 视频提示词师 A10 | 提示词组 | H3 视频提示词 |
+| `director` | 开拍前会签（导演） | 总负责 | 总对账 + 会签裁决 |
+| `render` | 视频渲染 P5 | 后期组 | 逐段生成 |
+| `check` | 画面校验 P6 | 后期组 | 过程/尾帧校验 |
+| `finalize` | 正片渲染·尾帧修复 P7 | 后期组 | |
+| `validate` | 全链路终检 P8 | 后期组 | 跨注册表一致性 |
+
+### 图片说明扫描 P-1 与参考图归属 P0
+
+参考图链路的两条前置，**都排在 A1 骨架之后、A2/A0 与 A8 之前**（挂载点见 `server/lib/job/segmentationMethods.js`）：
+
+- **P-1 图片说明扫描**（`server/lib/imageDescribe.js` + `server/prompts/agents/imageDescribe.txt`）：把图**逐张**喂给视觉模型写结构化内容说明（角色＝穿着/发型/身体/携带道具/状态/视角；场景＝空间/光线/色调/材质/尺度；道具＝外观/材质/状态），落库在**图片记录本身**的 `describe` / `describeAt` / `describeHash` 字段。纪律三条：①一次只喂一张图（多图同问会串图），并发 3；②按**文件内容 hash** 幂等（图没变就不重扫）；③`confirmed`（人工确认锁定）的图不被自动覆盖，只有显式「重新扫描」才重写。触发路径两条：`POST /api/images` 上传成功后后台扫这一张；任务内 P-1 阶段扫任务用到的图。扫描失败只告警、**不阻断任务**。
+- **P0 参考图归属判定**（`server/lib/job/imageBindings.js` + 注册表 `imageBindings`）：真的把上传图给模型看，逐张判定"这张图是给谁用的"，落成绑定表（`bindings[]`：`imageId → kind/target/variant/canonicalName`）。下游场景图（P1）、角色/道具参考图（P2）**先查这张表**，原来那套"按图名包含匹配猜图"降级为兜底（每次兜底都会在任务日志里写明图名/地点名/结果）。铁律三条：宁缺勿错、逐字认名（target 必须取自骨架地点清单/角色表）、**名字权威统一**（模型认定上传图的图名才是权威名时，按它把骨架/场景卡改名对齐）。
+- 分工：说明是"图里有什么"的**事实**，归属是"这张图是谁的"的**结论**；所以顺序是 P-1 → P0（P0 会把说明当辅助材料，同时明确要求归属结论必须来自它这次真看到的画面）。
+- 已知缺口（2026-09-19）：P-1/P0 有阶段状态与日志事件，但客户端 DAG 蓝图（`stage_meta.dart` 的 `kPipelineStages`）尚未收录这两个节点，画布上看不到；绑定表也没有独立的客户端面板。
+
+### 执行顺序（含并发批次）
+
+```
+A1 骨架 → P-1 图片说明扫描 → P0 参考图归属判定
+  → A8 分段（内含 A11 场记；A5 剧本与定界并行）
+  → A12 台词归属 → A13 导演细化
+  → A0 风格锚定（全片总视觉设计）
+  → 批1： A2 角色注册 ‖ A3 道具注册
+  → 批2： A4 场景设计 ‖ A9 图片提示词师
+  → 批3： A6 转场 ‖ A5 剧本 ‖ A7 声音 ‖ P2 缺失资产出图
+  → P8 全链路终检
+  → P1 场景图补全 → P3 转场落地·过渡图 → 开拍前会签（导演）→ P4 开场帧·位置图
+  → P5 视频渲染 → P6 画面校验 → P7 正片渲染·尾帧修复
+```
+
+- **并发批次**由 `runStageBatch()` 执行：同批阶段**数据上互不依赖**（各写各的注册表），并发才能把 LLM 并发额度填满——串行 `await` 时同一刻只有 1 个请求在飞，上限设 2 也一直空着一半。
+- 批3 里的 **P2 是生图**（走 ComfyUI，不占 LLM 额度），与三个 LLM 阶段**真重叠**。
+- 失败联动：任一阶段真失败或任务被取消 → 立即掐断同批仍在飞的 LLM 请求，不让其余阶段白烧算力。
+
+### 风格圣经：A0 是全片总视觉设计
+
+A0 产出的 `visualBible` 是全片视觉基调的唯一来源，**下游角色造型、道具材质、场景底图、转场、位置图、视频提示词全部从它派生**，所以它排在 A2/A3/A4 之前跑。
+
+- 产出 10 个字段：整体色调、**色彩板**（含具体色值倾向与用途）、光照风格、材质质感、**时代与科技质感**、镜头语言、**角色造型总则**、**各地点氛围基调**（逐一覆盖全片地点）、氛围后缀、风格禁忌。
+- 渲染统一走 `server/lib/visualBible.js` 的 `visualBibleBlock()`，下游各处引用**同一份**完整设计书（避免"转场只取镜头语言、场景底图只取氛围后缀"）。
+- **有意保留的分寸**：最终**喂给生图/生视频模型**的那句提示词仍只用精简的 `atmosphereSuffix`——图/视频模型对长文本不敏感，塞整本设计书会稀释重点。
+
+### 交接验收门与打回
+
+- 配置表：`server/lib/job/stageGates.js`（各环节**自己的**验收标准/原始材料/被验收物/可追责角色）
+- 执行器：`server/lib/job/stageGateRunner.js`（`_runGatedAgentStage()`）
+- 已挂门：**A0（导演视角审定）、A2、A3、A4、A7、A9**（外加原有的 A8 分段门与开拍前会签）
+- **打回带缺陷清单**：`defects` 会转成反馈文本拼进重跑 prompt（不是"拿同样输入盲目重跑"）
+- **A8 局部重切**：用骨架地点名做锚，缺陷点到哪个场景就只重切包含它的批次，其余复用上一轮结果
+- 阶段幂等复用（`reused`）或本轮无新设计（`designed === 0`）时不再多花一次验收调用
+
+### 角色表：由模型直读
+
+用户在运行面板手填的「角色表」（每行一个角色，`角色名｜性别｜年龄｜身高｜外貌｜声线`）**不再用正则解析**——自由写法（"约180cm""无实体（男声）""无生理年龄"）正则必然踩坑（实测会把年龄身高整列吞进外貌、把"无实体"标记丢掉）。
+
+改由 Agent `castParse`（`server/prompts/agents/castParse.txt`）在 **A2 阶段内部**读成结构化 `job.cast`（`name/aliases/gender/age/height/appearance/wardrobe/voice/voiceOnly`），要求逐字保留、照抄用户写法；读失败不阻断（A2 的 user 里同时带角色表原文兜底）。`cast` 与 `castText` 随任务落盘。
+
+### LLM 并发上限
+
+`settings.llm.maxConcurrency`（默认 **2**，本机推理服务器 2 并发效率最高）是**全局**闸门：`server/lib/llm.js` 的 lane 在保留"不同模型不混跑"语义的前提下，按此值排队。范围覆盖所有 LLM 调用（分段批、导演细化、逻辑检查、各阶段验收、A0–A13 全部 Agent、逐段提示词）。
+
+## Flutter 桌面客户端
+
+**前端路线（2026-09 定稿）：Flutter 桌面版为主，React web 版冻结。**
+
+- 源码：`client_flutter/`（Flutter，Windows 桌面）
+- 编译：`cd client_flutter` → `flutter build windows --release`
+  产物：`client_flutter/build/windows/x64/runner/Release/xiaoshuo_client.exe`
+- 启动：双击 `启动客户端.bat`（只负责拉起已编译的 exe；没编译过会提示先编译）。需要后端已在运行（`http://127.0.0.1:8787`）。
+- 本机 Flutter SDK 在 `flutter_sdk/flutter`（**未加入系统 PATH**，编译时用绝对路径调用）。它只是编译工具链、不是项目代码；编辑器若把它当项目代码扫描会刷出大量无关报错，可在 `.vscode/settings.json` 加 `dart.analysisExcludedFolders` 排除。
+- 流水线面板（`client_flutter/lib/panels/pipeline/`）：组织架构式 DAG，点节点看实时输出；运行中卡片外圈是流动彩虹、其入边流光自上游流向下游；选中节点高亮相关连线。
+
+## 版本与打包
+
+- **版本号两处同步**：客户端 `client_flutter/pubspec.yaml`（`version: 0.5.0+1`）与打包脚本 `client_flutter/installer.iss`（`#define MyAppVersion "0.5.0"`）。只改一处会出现"安装包版本与客户端内显示不一致"。
+- 打包流程（工作目录 `client_flutter/`）：
+
+```powershell
+# 1) 编译 Windows 桌面版（Flutter SDK 在 flutter_sdk/flutter，未加入系统 PATH，用绝对路径调用）
+& E:\autoxiaoshuo\flutter_sdk\flutter\bin\flutter.bat build windows --release
+# 2) 用 Inno Setup 6 的 ISCC.exe 编译安装包（用法见 installer.iss 头注）
+& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
+```
+
+- 产物：可执行 `client_flutter/build/windows/x64/runner/Release/xiaoshuo_client.exe`；安装包 `client_flutter/installer_output/H3剧情工作台_Setup_<版本>.exe`（安装到 `{autopf}\xiaoshuo_client`，可选桌面快捷方式）。
+- **安装/启动步骤**：①双击安装包装好客户端（或直接双击仓库根的 `启动客户端.bat` 拉起已编译的 exe）；②**后端必须先跑**——双击 `启动工作台.bat`（`node server/index.js`，监听 `127.0.0.1:8787`）；③客户端里打开「运行设置」填 LLM / ComfyUI 地址后粘贴小说开始。
+- **巡检验收**（改完代码至少跑这三样，全过才算跑得下去）：
+
+```powershell
+cd server
+Get-ChildItem scripts\smoke_*.mjs | ForEach-Object { node $_.FullName }   # 22 个冒烟脚本必须全过
+node --check <本次改过的 .js>                                            # 语法
+cd ..\client_flutter
+& ..\flutter_sdk\flutter\bin\flutter.bat analyze                         # 必须 0 issues
+```
+
+- 服务自检：`Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8787/api/health` 应返回 `{"ok":true,...}`（含 `codeVersion`＝最后一次代码改动时间、`pid`、`startedAt`）；图库说明扫描是否卡住看 `/api/images/describe/status` 的 `scanning` 字段。
+
+## 最近变更（2026-09-18 ~ 09-19）
+
+按改动时间倒序。**只有标「旁路」的未接生产流水线**，其余都跑在正式出片链路上：
+
+- **09-19 参考图归属绑定表 P0**（`server/lib/job/imageBindings.js` + 注册表 `imageBindings`）：每张上传图是谁的由模型**看图**判定，下游先查绑定表、图名匹配降级为兜底；并做「名字权威统一」（按上传图图名把骨架/场景卡改名对齐）。**生产流水线**。
+- **09-19 图片说明扫描 P-1**（`server/lib/imageDescribe.js` + `server/prompts/agents/imageDescribe.txt`）：3 并发、一次只喂一张图，为每张图写结构化说明并落库到图片记录本身；内容 hash 幂等、`confirmed` 图不被自动覆盖。**生产流水线**。
+- **09-19 上传类别必选**（`POST /api/images` 校验 + 客户端上传对话框 + 图库"未分类"提示）：类别不许留空，只收 `scene / character / prop / other`；`sceneMap / position / blocking / transition` 一律不收（那些只应由程序产出）。**生产流水线**。
+- **09-19 容量口径收窄**（`server/lib/job/segmentation.js`）：`MAX_PLACES_PER_SEGMENT = 4` ＝ **含起幅在内总共 4 个场景（3 个切换）**，长段不再放宽（30 秒也是 4 处，装不下就拆段）；A8 的 user、A8 验收门判据、程序兜底 `mergeCapacitySegments` 共用这一份数字与话术。**生产流水线**。
+- **09-18/19 团队对话线**（`server/lib/job/teamDialogue.js` + `server/lib/agentIdentity.js` + 客户端 `dialogue_panel.dart` / `pipeline_rail.dart`）：消息带身份对照表、**任务内保持记忆**（`data/jobs/<id>/dialogue.jsonl`，注入时原文优先，顶到 55k 压缩线才把最旧一段压成摘要存 `job.agentState.dialogueSummaries`）；思考**展示但不进上下文**（`splitThinking`）；纯确认消息丢弃；同一议题质疑/求证来回上限 2 轮（第 3 条由序号靠后一方落「议题定格」裁决）。**生产流水线**。
+- **09-18 失败归因 → 打回责任人 → 重跑**（`server/lib/job/failureAttribution.js`）与**停拍收窄**（`server/lib/job/escalation.js`）：只有"必须投资人提供"类问题才停拍，其余走责任人返工或带风险放行。**生产流水线**。
+- **09-17/18 3D 预演旁路管线**（`client_flutter/lib/previz/`：直线路网、场景压在路线上、街巷块、闪回贴起点背后、绑定表与镜头卡）：**旁路，未接生产**——只读已有产物做预演渲染，不参与任何阶段判定与出片，改它不影响成片；正式生产仍走 H3 + 图片记忆模式。
+
 ## 快速开始
 
-### 快捷启动 / 关闭
+### 桌面客户端（日常使用）
+
+1. 先起后端：双击 `启动工作台.bat`（它会启动 `server/index.js` 并顺带打开浏览器页面，浏览器可关掉）
+2. 再双击 `启动客户端.bat` 打开 Flutter 桌面客户端
+3. 客户端里配置「运行设置 → LLM 地址/模型」「ComfyUI 地址」，然后粘贴小说开始
+
+首次使用需先编译客户端：`cd client_flutter` → `flutter build windows --release`（Windows 桌面版）。
+
+### 快捷启动 / 关闭（后端 / React 版）
 
 直接双击项目目录里的：
 
@@ -194,6 +361,8 @@ npm start
 
 ## 3D 资产管线（TRELLIS.2）
 
+> **状态（决策 2026-09-07）：白膜链整体搁置**。实测 TRELLIS.2 重建质量与 LLM 自动运镜均达不到可用标准（室内单图重建方盒化、门洞误读、运镜规划不可控），正式生产一律走**图片记忆模式**（H3 定场草稿抽帧合成开场位置图），不再依赖白膜/3D 编辑器。以下文档保留作历史参考与「未来有更强模型时重启」的依据；期间若白膜相关代码报错，优先确认是否误开了白膜模式而非修白膜本身。
+
 ### 场景白膜（单图重建）
 
 每个场景底图 → `Trellis2PreProcessImage`（按 alpha bbox 居中方形裁剪）→ TRELLIS.2-4B 神经重建 → 低面数几何 + 烘焙贴图 GLB（默认 15000 面）。
@@ -253,6 +422,37 @@ npm start
 
 关键文件：后端 `server/lib/jobs.js`、`positionImage.js`、`blocking.js` 与 `shared/sceneImport.js`、`shared/layoutProjection.js`；前端 `src/components/Block3DEditor.jsx`、`src/three/sceneBuilder.js`（buildMannequin / applySilhouette / poseMannequin）；脚本 `scripts/img2scene/img2scene.py`、`obj_preview.py`。
 
+## 下一步开发计划：总控Agent × 运行日志 合并（记录于 2026-09-08，未开工）
+
+> 用户决策方向：把总控Agent与运行日志两个模块**合并成一个整体**，改成完全单独的弹窗；同时原日志区空着可惜，合并后的模块可以**常驻**在那。
+
+### 1. 合并形态
+
+- **一个组件、两种宿主**：合并「总控对话 + 运行日志」为单一模块（建议新组件 `DirectorPanel.jsx`，吸收现 `AgentPanel.jsx` 与 `RunPanel.jsx` 底部日志区），同一时间线混排——日志事件流 + 总控对话气泡/求助决策穿插展示（求助本就由日志事件触发，混排后因果一目了然）。
+- **弹窗模式**：顶栏「总控导演」点开＝可拖拽/可调大小的独立浮动窗（沿用 AgentPanel 现有浮动窗交互：标题栏拖动、右下角手柄调大小、点×关闭、点开常驻）。
+- **常驻模式**：右列「连续生成」面板底部原日志区直接嵌入该模块的紧凑版（事件流 + 对话输入框），不再单独留一个光秃秃的日志列表；弹窗与常驻实例共享同一数据源（`job.events` + `agentState`），任一处的对话/指令两边实时同步。
+- RunPanel 腾出的空间给生成按钮与进度，日志/总控不再挤在生成面板里。
+
+### 2. 待定设计点：运行日志要不要进入总控上下文
+
+日志动辄数百上千行，全量进上下文会顶爆预算（`maxContextChars` 默认 12K），且违反「system 静态前缀」缓存铁律。候选方案（倾向 A+C 组合）：
+
+- **A. 结构化摘要注入**（默认）：只把关键事件压成时间线摘要进上下文——段状态变化（开始/成功/失败+原因）、校验不过条目、warning、求助与决策；错误去重计数（「超时 ×4」而非 4 行）。摘要放 user 尾部动态区，不碰 system 前缀。
+- **B. 全量日志**：不采纳——token 爆炸且信噪比低。
+- **C. 按需取日志**（总控自主）：仿照已实现的「自主读图」两轮机制，总控可在决策里输出 `requestLogs`（如「第 18 段最近 20 条」），系统截取对应日志片段附上再问一轮。平时零消耗，卡壳时总控自己深挖细节。
+
+### 3. 涉及文件
+
+- 前端：`src/components/AgentPanel.jsx`（对话/指令/求助/反馈 Tab、气泡样式、上下文预算条迁入）、`src/components/RunPanel.jsx`（日志区剥离）、新 `DirectorPanel.jsx`、`src/App.jsx`（宿主切换：常驻嵌入 + 浮动窗）。
+- 后端：`server/lib/agent.js`（上下文组装处新增日志摘要块 + `requestLogs` 解析）、`server/lib/jobs.js`（事件已有 `job.events` 落库，需要按段/类型截取的工具函数）。
+- 约束：日志摘要文本属动态内容，必须放 user 尾部；求助/决策记录合并进事件流展示时保留现有 agent 事件类型标记，前端按类型渲染气泡或日志行。
+
+### 4. 验收要点
+
+- 常驻实例与弹窗同时打开时状态同步（对话一边发、另一边即时可见）；
+- 总控上下文统计里日志摘要单独列字数（同「含图 XK」口径），超预算行为与现压缩机制一致；
+- 未配置总控（纯日志模式）时该模块退化为原日志列表＋不产生任何 LLM 调用。
+
 ## 待开发项：角色资产管理
 
 > 记录于 2026-09-07，尚未实现。围绕「参考图/资产面板」的角色资产管理体验改进。
@@ -260,13 +460,26 @@ npm start
 1. **缺失角色单独生成按钮**：当前缺失角色/场景只能在任务启动时由 `ensureMissingAssets` 批量自动生成。需要在资产面板为每个「检测到但还没有参考图」的角色提供独立的「生成」按钮，可单独补生成某个角色（不必跑整个任务）。注意：标准流程下分段卡片的「生图提示词」区已有单项「生成角色图」按钮，但它依赖导演细化产出的 `imagePrompts`——极简流程该清单为空，缺失角色完全不可见也不可单独生成，需把 cast 兜底推导出的缺失角色同样呈现出来。
 2. **角色设定自动填入提示词 + 可编辑**（设计决策 2026-09-07）：角色简表里的设定（性别/年龄/外貌）自动拼进生图提示词——后端 `ensureMissingAssets` 已这样做（`{名}（性别，年龄，外貌）正面/侧面/背面多角度角色设定图…`），但只发生在生成瞬间、用户看不到。要改成：面板上把拼好的完整提示词**显性展示且可直接编辑**（输入框/文本域），用户改过的提示词优先于自动拼装结果，点「生成」用改后的内容出图；未修改则维持自动拼装。方便微调画风、服装、镜头角度等。
 3. **重大外貌变化触发重新定妆**（设计决策 2026-09-07）：剧本角色简表中的**妆容/发型/服装等重大外貌变化**（如"化妆成贵妇""剃头""断臂后包扎"），角色定妆照必须随之更新——当前只按"名字有无图"判断（`assetAlreadyExists`），改了简表外貌但旧图仍在会被继续复用。需要：检测简表外貌字段相对已生成图片记录（需存生成时的外貌快照/哈希）发生变化 → 提示并支持一键重新生成定妆照。细微修改（换口红色号、加疤等）应走**图片编辑**而非整图重生成（保持脸型一致），但目前缺少"听话"的精确图像编辑工作流（见调研记录），重大变化可先走整图重生成。
-4. **资产分类**：参考图/资产面板目前所有图混排。需要按类型分类展示——至少区分「角色」「场景」（以及位置图、起始/尾帧等已有 `kind`），支持分类筛选/分组，方便在角色多、场景多的项目里快速定位。
+4. **资产分类**（已实现 2026-09-08）：参考图面板顶部加「全部/角色/场景/位置图/其他」Tab 按 `kind` 过滤（blocking 归位置图，relationAnchor/lastFrame 归其他），选择持久化。
 
 现状参考：角色/场景图在 `job.images` 中带 `kind`（`character` / `scene` / `position` / `startFrame` / `lastFrame`）字段，资产面板与 `assetAlreadyExists` 已按 `kind` + `label` 匹配，分类展示与单独生成可复用这套 `kind` 体系；生成入口为 `ensureMissingAssets` 的 `generateOne`（`runImageWorkflow` + `addImage`）。
 
+## 待开发项：道具资产管理（锚定图 + 突变校验）
+
+> 记录于 2026-09-08，尚未实现。与角色资产同属资产管理，复用 `kind` + `label` 体系。
+
+1. **反复出现的道具需要锚定图**：剧本中多次出场的道具（火把、金属棍、旧书、轮椅、义体等）必须有统一的锚定参考图，否则每段 H3 各画各的、外观漂移。需要：
+   - 剧本解析阶段识别道具清单（角色简表之外新增「道具」维度：从剧情原文/分段内容中抽取反复出现的具体物件，含首次出场的外貌描述）；
+   - 用户可在资产面板为道具上传/指定锚定图；**未提供则自动生成**（走文生图，提示词=道具名+剧本外貌描述，`kind: "prop"`，命名与 label 对齐便于匹配）；
+   - 生成分段提示词时，本段出场道具的锚定图作为参考图注入 H3（与角色参考图同机制，占参考图名额需计入上限并遵守超限 warning）。
+2. **流程校验：道具是否突变**：抽帧校验（vLLM）需新增道具一致性检查项——对比本段抽帧中的关键道具与锚定图/上一段尾帧（如「上一段还是火把，下一段变成金属棍」即判失败），失败走现有重试/求助总控链路；校验请求需带本段道具清单与对应锚定图。
+3. **缺失道具图检测**：任务启动/分段完成后检查本段出场道具是否已有锚定图（同 `ensureMissingAssets` 对角色的逻辑：排除泛指/一次性物件，只处理反复出现的具名道具），缺失时提示并支持一键生成（与「缺失角色单独生成按钮」同面板同交互）。
+
 ## 待开发方向：3D 运镜与人物连续性
 
-> 决策（2026-09-03）：**3D 运镜里的“人物移动”不做**——预演中人物为初始站位不动，人物走位交由 H3 提示词文字驱动。3D 的价值收敛为两件事：人物初始位置/朝向参考 + 相机运镜参考视频（`camera_seg`）。以下为后续可能演进的方向，先记录需求，暂不实现。
+> 决策（2026-09-07）：**LLM 自动运镜方向搁置**——当前模型能力下 3D 运镜规划基本不可用，等以后有更强模型再重启；人物位置改由图片记忆模式（H3 定场草稿 + 尾帧落位回写）承担。以下内容保留作重启时的需求依据。
+>
+> 决策（2026-09-03）：**3D 运镜里的"人物移动"不做**——预演中人物为初始站位不动，人物走位交由 H3 提示词文字驱动。3D 的价值收敛为两件事：人物初始位置/朝向参考 + 相机运镜参考视频（`camera_seg`）。以下为后续可能演进的方向，先记录需求，暂不实现。
 
 ### 1. 分段尾帧的人物位置复定（已实现 2026-09-04）
 
@@ -312,7 +525,7 @@ npm start
 - `902 / 9000+ / 9300+`：首帧 LoadImage / 参考图 LoadImage / 参考视频 VHS_LoadVideo（降载 8fps+320 宽）
 - `59 / 970`：MiniMaxH3MotionContext 运动上下文接续 + 上一段视频 VHS_LoadVideo
 - `971 / 972`：潜空间保存/加载（h3_context，跳过 mp4 解码损耗）
-- `22 / 23 / 807 / 808`：草稿 20 步 / 精修 2 步 / ExtendIntermediateSigmas / H3SigmaRefiner
+- `22 / 23 / 807 / 808`：草稿采样调度（模板默认 **10 步**；极速验证档覆盖成 `validateSteps`＝4 步）/ 精修 2 步调度 / ExtendIntermediateSigmas / H3SigmaRefiner（后三个同属精修采样链，`quality=fast` 时**整链摘除**）
 - `809 / 810 / 811`：AV 潜空间分离 / 3D 放大 1.5x（minimax_h3_latent_upscaler_3d）/ 合并
 - `164 / 165`：提取首帧和尾帧 / 保存尾帧；`48`：VHS_VideoCombine 保存成片
 
@@ -323,6 +536,50 @@ npm start
 - `server/templates/image_tail_fix.json`：尾帧修复与高清放大
 
 尾帧回传时，上一段尾帧会重新上传到生图/视频 ComfyUI 输入目录，并作为下一段的“本段起始帧参考”使用；它不是本段结尾帧，本段结尾必须停在新状态。
+
+### 2026-09-16 口径定稿（改这些地方之前先读这一节）
+
+- **草稿 / 正片两条链**：草稿＝`validateSteps` **4 步** @ `validateMegapixels` **0.4**（靠 turbo LoRA 拉满加速，它存在的意义就是**快速验证提示词**）；正片＝模板默认 **10 步** @ `finalMegapixels` **0.6**。**二采（`quality`）与潜空间放大（`upscale`）是两个独立开关**，正片工作流（文戏/武戏两套 LoRA 链，用户单独提供）**参数不要动**。
+  ⚠️ `quality=fast` 时精修采样链（`23/20/44/45/27`）**整链摘除**，27 号"最终分辨率"节点根本不存在，全片只剩 26 号一个分辨率控制点 → 正片分辨率必须写进 26 号（判据 `isFinalPass`，见 `server/lib/workflow.js` 分辨率段）。草稿模板是不是独立文件不重要，"够快"才重要。
+- **位置图闸门（首帧三条来源，前两条一律不建位置图）**：①上一段尾帧（同场景接续）②转场过渡图（换场进来的链首段，判据 `hasTransitionRef`）③两条都没有才建。**转场链首段的 0.00 秒首帧＝上一场最后一段的尾帧**（`chainLoop` 从 `job.results` 取上一段结果，跨场景不再注入位置图）。
+- **质检不过的图不入库、不挂门、不给用户看**：位置图不合格 → 程序自己重抽 → 咨询总控（导演）→ 都无解才停下报清楚；人工「驳回重抽」若新图仍不合格 → **不换图**，只把"这版仍未通过"写回门条目。绝不把「（校验未过）」的图推进确认门。
+- **缺素材＝去合成素材**：位置图链路发现缺角色参考图时自动补生成，补不出来（只闻其声/群体称谓/非具名）才停；不许降级成"按文字把人画进画面"，也不许"缺图就停"。
+- **打回重写必须带上一版上下文**：`runAgent` 通用重试把上一版输出作为 assistant 消息进 history，下一轮只喂"质检意见＋只改被点出的问题、其余逐字保留"；A10 段内打回（静态外观/姿势矛盾/缺台词/字数）与尾帧打回同样带上上一版。服务端抖动（409/超时）仍**原样重试**。
+- **阶段产物复用前置到入口**：`_runGatedAgentStage` 在跑 Agent 之前先比产物指纹（`stageVerified` hash 命中且非 `gateBlocked`）→ **整个阶段跳过**（此前指纹只用于跳过后置验收、阶段本体照样重跑）。白名单：`sound` / `imagePrompts`。
+- **P 系列卡片要有内容**：程序化阶段没有 LLM 正文，P1–P4 按 `_runStep` 流式上下文（当前阶段）归属、P5–P7 按事件类型归属；P8 与 A 系列有 LLM 正文**不推日志**（混进去会把正文挤出卡片窗口）；`comfy_progress` 一律不推。
+- **草稿/正片并发是整片级**：后台正片队列（`pendingFinals`/`finalFailures`）挂 `shared`，只在"整片收尾"与"回退重做前"两处 drain——写在每条场景链末尾会让草稿链在每次换场处等正片（表现成串行）。在途上限 `settings.generation.maxInflightFinals`（默认 3），到上限只等**最早一条**完成。
+- **回忆类节拍必须给 `memoryMode`**：骨架输出校验强制（缺失即让 A1 重填）；`insertResumeFrom` 漏标时按**插入式兜底**（前提：回程回到同一地点，换地点仍不接）。漏标会让"已经演回原地的回程段"被判成真换场 → 画面重复往返一遍 + 多烧一张位置图。
+- **卧姿只看原文的接触描写、不得自行转换**：「脊椎/后背/后脑贴着X」「躺」「仰面」＝仰卧；「趴」「伏」「脸朝下」「脸埋入」＝俯卧；没写清就不编。**A8 验收交付物必须带每段「原文＋站位」两行**，判据含"体位写反＝缺陷""站位缺失＝缺陷"（此前交付物只有 scene/title/summary，验收员无从核对）。
+- **生图模板已剥离「✨提示词优化」支路**（PromptExpand → 外部 LLM → ShowText）：它挂在输出节点上，ComfyUI 每次生图都会真调一次外部 LLM；代码侧 `stripPromptExpandBranches` 兜底防回滚。
+- **台词归属的依据指纹写完立刻落盘**（不走 3 秒防抖）：否则阶段刚跑完就被重启会丢指纹、下次启动整片重判；重判时日志点名"依据变了：分段原文/编剧剧本/角色表"。
+- **闪回必须有听觉锚点**：纯画面看不出"这是回忆"。编剧层（`prompts/agents/script.txt`）要求回忆场次**原样保留**原文的旁白/心声/画外叙事声（mode 判 `off`/`inner`，无主就写「旁白」），**绝不为它编造台词**；导演层（`prompts.js` 的 A13 规则 5.7）要求把"这是回忆"落到镜头上——优先听感处理（混响加重、底噪抽离、音量变远），画面辅助用冷调/颗粒/柔焦/暗角，禁止只靠一个硬切。
+- **转场段按三图展示**（前端 `segments_panel.dart`）：场景切换卡现在是「**起点场景图 → 过场图 → 终点场景图**」，过场图取 `transitionRegistry.transitions[].bridgeImageId`（未生成时显示占位）。注意这只是**展示**：进参考图清单的仍只有过场图与终点场景图，起点由上一段尾帧承载（参考图名额有限）。
+- **人物称呼必须逐字沿用骨架**（2026-09-16 停拍事故的根因）：A1 骨架写「磨刀人甲（拆解铺/追捕者）」，A8 在分段 `characters` 里改写成「磨刀的男人」，A2 就把两个名字各注册一份 → 角色分裂成两个条目，缺图清单、图片提示词的出场段、位置图人物全跟着错。已在 **A8 分段验收门**加判据：分段称呼必须与骨架对应节拍逐字一致，不得自造别名/简称/描述性改写。
+- **缺图条目的段分由程序推导**（`job.imagePromptCoverage`，见 `agents/imagePrompts.js` 的 `mergeImagePromptsIntoSegments`）：按「本段原文/出场人物里是否出现该名字（含注册表 `aliases`）」算，与 P2 缺图清单同源；**A9 只负责写提示词文本**。A9 验收门的交付物直接用这份段分，验收标准也明确「段分以交付物数字为准，不许拿骨架逐段反推」——骨架是节拍级概括、分段是逐段事实，本来就会不一致，此前两轮打回全出在这里。段上数据保持**增补**语义（`needsGeneration=false` 的已有图条目绝不被覆盖）。
+- **插入式回忆的「进入段」与「回程段」都不建位置图、都不设计转场**（2026-09-16 追加定稿，见 `chains.js` 的 `isInsertMemoryEntry` / `insertResumeFrom`、`agents/transitions.js` 的 `collectTransitionPoints`）：
+  - **进入段**（「回忆·X」的第一段）：闪回是"眼前闪过"，开场画面仍在现实场景里 → 接上一段尾帧继续演，**不建位置图**（此前当新场景处理，开场直接切到回忆场景、还白烧一张「位置关系·回忆·X」）。
+  - **回程段**（回忆块之后回到原地点的那段）：已经在链内接回忆前那段的尾帧 → **不建位置图、也不设计转场**（此前给它设计一条"回忆场景→原场景"的转场＝让同一段往返演两遍，客户端多一张多余的转场卡）。判据以骨架 `memoryMode` 为准，**漏标（空）按插入式兜底**，明确标 `narrative` 的一律按真换场处理（进入段要建位置图、回程段要建位置图、两侧都要转场）。
+  - 判据一旦跑偏的表现：第 3 段已经演完"拆解铺→出租屋→拆解铺"，第 4 段还被标转场；第 3 段有回忆场景参考图、反而没有回拆解台那段的场景图。
+- **参考图清单必须在 A13 结束时对每一段落定**（`assets.js` 的 `refreshSegmentImageRefs`，`orchestrationPrep.js` 里 A13 之后接线）：A8 按定稿清空 `imageIds`、清单由 A13 重推，而 A13 的 `enrichModeOf` 只对判 `full` 的段重推——判 `skip` 的段（A8「导演剧本模式」自带 shots 骨架的那批）会一直带着空清单走到渲染（实测 23 段里 22 段是空的：客户端表现为"某段参考图一张都没有""第 N 段之后每段只剩一张转场图、连本段场景图都没有"）。收口是纯程序、幂等、不调 LLM。
+- **「这张图是不是这个角色的参考图」只有一份判据**（`job/io.js` 的 `characterImageMatchesLabel`）：缺图判据 `assetAlreadyExists` 与注册表绑定 `attachProgrammaticFields` **必须共用同一份实现**。此前①认包含关系（`宗馨薇（绷带装）` 算"已有图"→ 不再生成）、②认逐字相等（绑不进注册表）→ 用户上传的那张参考图既不会被重新生成、又永远绑不上，全片一段都没用上。另外 **P2 生成完角色图当场绑定注册表**（`assets.js` 的 `generateAssetFor`，走 `writeRegistry` 双写）：P2 排在 A2 之后，只靠 A2 那一趟绑定等于新图永远进不了清单（实测「拾荒老人」生成完 23 段无一段引用）。
+
+### 2026-09-17 口径定稿（改这些地方之前先读这一节）
+
+- **延续尾帧是默认，硬启动新场景是唯一的例外**（用户原话：「除非新片段跟上一个片段完全没有关系，硬启动新场景，才可能出现不用尾帧的情况，否则不管是环境切换到过场图，还是新图，事实上都应该延续使用尾帧，否则就是错误的，会导致人物关系跳变」）。
+  - 判据字段由 A13 产出（`prompts.js` 规则 8.5）：`openingSpace`（本段 0.00 秒所在场景）、`closingSpace`（结束所在场景）、`spacesInSegment`（本段镜头里出现过的场景，按序）、`prevSceneVisible`（上一段结束场景在本段还会不会出现）。落库归一成 `continueFrom`（`previous` / `hardCut`），读取统一走 [chains.js](file:///e:/autoxiaoshuo/server/lib/job/chains.js) 的 `continuesFromPrevious` / `segmentContinuityKind`（**老数据两个字段都没有时按"延续"处理**，行为与改动前一致）。
+  - **首帧只有三种来源**：①上一段尾帧（默认路径，含换地点、含段内换场）②硬启动段的转场过渡图 ③硬启动段自己重新摆的位置图。
+- **位置图只给"与上一段毫无关系的硬启动新场景"**（`needsPositionAnchor` / `positionGateNeeded`）：同场景继续、换地点但接着演、段内换了场景（回忆/想象闪回）一律不摆位置图，全片这类"硬启动"段应极少（用户：「可以中间靠后的段落有一个，除非后面我增加算力节点，否则不应该再多了」）。
+- **段内换场＝硬切，不要过场图**：回忆/想象是瞬回（用户：「回忆直接切镜头的，过场图你要来做什么呢？……这种本来没有过程，硬切，直接切」），中间那张图就是**回忆场景图本身**；客户端按「起点场景图 → 本段切进去的场景图 → 切回来的场景图」展示**本段自己的过程**（`segments_panel.dart`，数据优先取段上的 `spacesInSegment`）。P3（过渡图）只为 `sceneChange`（换地点但人物接着演）生成过场图。
+- **客户端的场景分类重新定义**（用户：「其实这个就是对分段场景的一个重新分类」）：不再拿"场景名变了"当"新场景"，改为 `开场` / `新场景·重新定场`（hardCut）/ `段内换场` / `换场`（换地点但接着演）/ `延续`。`newScene` 字段仍由 A8 按场景名维护，但**所有"下一段是否延续"的判断都改走 `continuesFromPrevious`**（尾帧继承、连贯性质检的"允许状态重置"、结束位置继承三处）。
+- **链恒为连续区间**：删除了"插入式回忆回程段跳回回忆前那段"的链跳转（`insertResumeFrom` / `isInsertMemoryEntry` 已删）——回程段就是**顺序接上一段尾帧**（用户：「他就应该延续第三段尾帧的位置关系」）。链首只出现在硬启动新场景（或本次渲染起点）。
+- **场景地图**（用户：「还是应该出一个地图来参考的吧？……标记上每个场景图在地图上的位置，人物是怎么移动的……不然我怕有些场景设计的，压根就不可能连上」）：P1（场景图补全）最前面产出**两张**：
+  - **《场景地图·世界位置》＝真正的地图**（[sceneMapWorld.js](file:///e:/autoxiaoshuo/server/lib/job/sceneMapWorld.js) 推断布局 + [sceneMapWorldPaint.js](file:///e:/autoxiaoshuo/server/lib/job/sceneMapWorldPaint.js) 绘制）：把每个场景**缩小成地图上的一个点**，四周是更大的参照物（城区轮廓、主街、河道、桥洞、管道层），人路线用橙色虚线串起来。位置只有两个来源，不许凭空编：① 场景卡的空间描述 ② 原文里的方位与地标线索；每条位置都写 `basis`（依据），推不出方位的标 `confidence: low` → 图上用**红虚线＋"方位待核"**标出来。点位做过**保序松弛**（把挤成一团的点沿连线方向推开，相对方位不变）。布局落盘 `job.sceneMapWorld`（PERSIST_FIELDS）并**喂给 A6 转场设计**（坐标翻译成"方位词＋距离感"，模型据此判断两处空间上是否真的连得上）。
+  - **《场景地图·顺序图》**（[sceneMap.js](file:///e:/autoxiaoshuo/server/lib/job/sceneMap.js)）：流程图形态——方块＝场景（嵌该场景已生成参考图的缩略）、文字＝场景名＋空间说明、橙箭头＝人物移动顺序。排版三条硬约束：①文字自己换行 + 超长截断（24 字/行）②一行两个方块，行内水平直连、跨行走"下方→横移→下方"折线（横段在行间空白带），跨多行/往回走绕画布外侧通道 ③深底高对比。
+  - 两张图都进图库（`kind=sceneMap`，参考图面板"地图"页），**不进段参考图清单**。另有一张《场景地图·生成》（把顺序图当结构参考喂生图）只当氛围参考——**图像模型画中文必然写花**，要准就看上面两张。
+- **转场对必须与 A6 同源**：P3 的核对/过渡图对取自 `collectTransitionPoints`（同一份判据），不再按"相邻段场景名不同"现场推——否则回忆段自己切回来会被当成一次换场，报"缺条目"白打回 A6 一轮（实测）。
+- **转场详略跟原文节奏**：原文把过程省略掉（"他们直接到了某处""过了半个时辰"）＝硬切；一路跑/一路走进下一个地点、状态连续＝延续。连续换地点（潜入、出门吃饭那种）可以用"过程镜头 + 连续换地点"表现，但受参考图名额限制，**一段内太多就拆开**。
+- **讲故事 ≠ 回忆/想象**：回忆、想象是"眼前闪过"，回来时状态接得上 → 通常延续；**讲故事/转述**是有人在现实里说一段，讲完之后现实里的人物位置关系可能已经变了 → 那种情况填 `prevSceneVisible=false`（＝重新定场），不要硬接尾帧。
+- **3D 预演的顺序纠正**：预演要**等模型（A13 分镜）完成之后**再做，并**按分镜描述逐镜切镜**（一镜一机位），不要再在写提示词之前"瞎演"；可行性方案见 [docs/3D预演_可行性调研_2026-09-17.md](file:///e:/autoxiaoshuo/docs/3D%E9%A2%84%E6%BC%94_%E5%8F%AF%E8%A1%8C%E6%80%A7%E8%B0%83%E7%A0%94_2026-09-17.md)。
 
 ## 首帧锁定实现
 
@@ -341,27 +598,33 @@ ComfyUI 0.31.1 的 H3 核心在 `minimax_keyframes` 与 `minimax_refs` 同时存
 ├─ server/                  # 后端（Express，端口 8787）
 │  ├─ index.js              # 入口：路由、静态服务、请求超时放宽（TRELLIS 长请求）
 │  ├─ lib/                  # 业务模块
+│  │  ├─ agents/            # 各创作 Agent（style/characters/props/scenes/transitions/sound/segment/castParse…）
+│  │  ├─ job/               # 流水线阶段实现（orchestrationPrep 编排/并发批次、orchestration、stageGates 验收门配置、stageGateRunner、chainLoop、handoff…）
+│  │  ├─ pipeline/          # 流水线基础设施（orchestrator/retry/events）
+│  │  ├─ registries/         # 注册表基础设施（schema 数据契约 / store 落盘 / migrate 兜底推导）
+│  │  ├─ visualBible.js     # 风格圣经统一渲染（下游各处引用同一份）
 │  │  ├─ jobs.js            # 任务状态机、白膜确认门、连续生成
 │  │  ├─ trellis.js         # TRELLIS.2 3D 资产管线（场景/人物、缓存、关联）
 │  │  ├─ comfy.js           # ComfyUI 客户端（提交/轮询/下载）
-│  │  ├─ llm.js             # OpenAI 兼容 LLM 客户端
+│  │  ├─ llm.js             # LLM 客户端（含全局并发闸门）
 │  │  ├─ settings.js        # 设置与多节点聚合
 │  │  ├─ blocking.js        # 位置图/站位布局
 │  │  ├─ positionImage.js   # 位置图合成
-│  │  ├─ cameraPreview.js   # 3D 运镜预演
 │  │  ├─ screenplay.js      # 分段
-│  │  ├─ imageWorkflows.js  # 生图工作流
 │  │  └─ ...                # 其余见 lib/ 目录
 │  ├─ templates/            # ComfyUI 工作流模板（视频/角色表/场景/尾帧修复）
-│  └─ prompts/              # 导演/使用说明提示词
-├─ src/                     # 前端（React + Vite）
+│  └─ prompts/agents/       # 各 Agent 的静态 system 提示词（字节级不变，动态素材一律走 user）
+├─ client_flutter/          # 前端主入口：Flutter Windows 桌面客户端
+│  └─ lib/panels/pipeline/  # 流水线 DAG 面板（stage_meta 节点蓝图 / registry_browser 注册表浏览）
+├─ src/                     # 前端（React + Vite，已冻结，保留不再迭代）
 │  ├─ components/           # 面板与弹窗（含 Model3DViewerModal / WhiteMembraneConfirmModal / Block3DEditor / AgentPanel 总控面板）
 │  ├─ three/                # Three.js 场景构建与相机动画
 │  └─ styles.css
 ├─ shared/                  # 前后端共享（sceneImport / layoutProjection / characterActions 动作目录）
 ├─ scripts/                 # 工具脚本（见下节）
 ├─ data/                    # 运行时数据（gitignore）
-├─ dist/                    # 前端构建产物（gitignore）
+├─ dist/                    # React 前端构建产物（gitignore）
+├─ 启动客户端.bat           # 拉起 Flutter 桌面客户端（需后端已运行）
 ├─ 启动工作台.bat / 关闭工作台.bat
 ├─ start-comfyui-4080.bat   # 4080 视频渲染节点启动/自检（融合模型清单）
 └─ 模型清单.md              # 各节点模型清单（含废弃清单，勿重复下载）
@@ -386,6 +649,12 @@ ComfyUI 0.31.1 的 H3 核心在 `minimax_keyframes` 与 `minimax_refs` 同时存
 
 ## 常见问题与避坑
 
+- **归一化白名单：新增字段必须同步三处**（本项目反复踩的坑）：注册表字段要加进 `server/lib/registries/schema.js` 对应归一化函数（**没写进归一化的字段会被静默丢弃**）；要让总控对话能改它，还要加进 `server/lib/agentRegistryPatch.js` 的 `EDITABLE_FIELDS`（`locationMoods` 那种"按场景定位的数组 upsert"是特例）；新增注册表**类型**要同时加 `REGISTRY_KINDS` + `NORMALIZERS`。任务级新字段还要进 `server/lib/job/lifecycle.js` 的 `PERSIST_FIELDS`，否则重启即丢。
+- **幂等守卫不得吞返工**：所有阶段复用/跳过判断都必须写成"**`rejectFeedback` / `rework` 非空时一律不复用**"（见 `server/lib/agents/*.js` 的 `!rejectFeedback && …`、`server/lib/job/imageBindings.js` 的两条复用分支）。漏了这条就会"看起来在改、其实一次模型都没调"，连报三轮后判停滞、任务被取消（实测 A0 与 A1 都栽过）。
+- **容量口径**：一段视频的**总场景数（含起幅）≤ 4**（＝3 个切换），**不是**"起幅之外还能再放 4 个"。数字与话术只有一份：`server/lib/job/segmentation.js` 的 `MAX_PLACES_PER_SEGMENT` / `placeCapacity()` / `capacityCountBasisText()`；A8 的 user 注入、A8 验收门判据、程序兜底 `mergeCapacitySegments` 三处引用同一份，**改数字只改这里**。
+- **上传图必须选类别**（2026-09-19 定稿）：`server/lib/store.js` 的 `UPLOAD_IMAGE_KINDS = ["scene","character","prop","other"]` 是两端唯一一份单选项。类别留空等于自认 `other`，而 `matchSceneImage` 只认 `kind === "scene"` → 用户明明传了场景图，程序却到处判"没有场景图"、反复重画。
+- **3D 预演是旁路**（2026-09-17 定稿）：`client_flutter/lib/previz/` 那一套（直线路网、街巷块、闪回贴起点背后…）**不接生产流水线**，只做预演展示，不写回任何阶段判定；动它前先确认改的不是出片链路。
+- **图片说明/绑定表的落盘只有一条路径**：`images.json` 的读写必须全部走 `server/lib/store.js`（内含 `withImagesLock` 串行锁——3 并发扫描各自"读-改-写"会互相覆盖、只剩最后一张的说明）；重扫说明要显式 `force`，不要绕开 `confirmed` 锁。
 - **TRELLIS 输入图必须是近正方形**：16:9 宽幅图会被上下各加约 44% 黑边，导致门洞被解读成凹龛/墙脚窄缝、墙体碎片化。先用 `make-square-inputs.py` 补边。
 - **TRELLIS 室内场景白膜是方盒子**：默认 HYBRID 模式（`TRELLIS_NO_FILL=2`）+ 禁 `keep_only_shell/remove_inner_faces/remove_floaters`；如果内部还坍塌/门洞封死，切 `TRELLIS_NO_FILL=3` 激进挖空；参数修改后必须删除旧缓存（`data/generated/trellis_scene/<名>.*`）才会生效。
 - **动作迁移模式上传视频后切回普通模式**：上传的原始参考视频仍留在任务目录（`data/jobs/<ID>/action_ref_video.*`），但只在 pipeline=`actionMigrate` 时生效；切回极小/标准流程不会用到它，也不会自动删除。
@@ -399,5 +668,9 @@ ComfyUI 0.31.1 的 H3 核心在 `minimax_keyframes` 与 `minimax_refs` 同时存
 - **坐姿人物可能悬空**：Sitting_* 动画根节点不下降，坐姿人物按家具台面高度 `h` 摆放时可能浮在椅子上方，需调 `h` 或动画偏移（当前未处理）。
 - **人物四视图并发转换**：RGBA 转换临时文件必须用进程号 + 随机后缀命名，避免并发时文件重名导致 PNG 损坏和 Trellis2PreProcessImage 崩溃。
 - **浏览器缓存**：前端资源带哈希文件名 + `Cache-Control: no-cache`；场景预览页带版本参数（`?v=`）绕过缓存。
+- **流水线阶段标题有两处，改一处必须同步另一处**：画布节点名在 `client_flutter/lib/panels/pipeline/stage_meta.dart`，后端日志标题在 `server/lib/job/orchestrationPrep.js` / `orchestration.js` / `chainLoop.js` / `segmentationMethods.js`；只改一处会导致"画布名字变了、日志还是老名字"。同理 `dependsOn` 必须与代码真实读取的注册表一致，否则画布上会出现并不存在的依赖线。
+- **不要用正则解析自由文本角色表**（已废弃的 `server/lib/castText.js`）：用户写法多样（"约180cm""无实体（男声）""无生理年龄"），正则必然把年龄/身高整列吞进外貌、把"无实体"标记丢掉；现由 Agent `castParse` 用模型直读。
+- **Flutter SDK 放在项目目录内会刷大量无关报错**：`flutter_sdk/` 只是编译工具链、不是项目代码，编辑器默认会把它当项目代码扫描 Flutter 自身的测试夹具与废弃 API。在 `.vscode/settings.json` 加 `"dart.analysisExcludedFolders": ["${workspaceFolder}/flutter_sdk"]`（配合 `files.exclude` / `search.exclude` / `files.watcherExclude`）即可消除，与编译无关。
+- **改完文件务必回读复核**：本项目编辑过程中出现过"编辑工具报成功但文件实际没变"的情况，尤其是 IDE 里打开着的文件；改完用 grep 或 Read 确认落盘再继续。
 
-更完整的制作避坑说明见 [docs/AI漫剧改进指南.md](docs/AI漫剧改进指南.md)。
+更完整的制作避坑说明见 [docs/AI漫剧改进指南.md](docs/AI漫剧改进指南.md)，本轮流水线改造的详细交接见 [docs/交接说明_2026-09-11.md](docs/交接说明_2026-09-11.md)。

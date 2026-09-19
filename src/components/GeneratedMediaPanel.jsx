@@ -3,14 +3,16 @@ import {
   Frame,
   Clapperboard,
   FolderDown,
+  FolderArchive,
   Maximize2,
+  Play,
   WandSparkles,
   Trash2,
   History,
   Loader2,
   ChevronDown,
 } from "lucide-react";
-import { mediaUrl } from "../lib/url.js";
+import { mediaUrl, apiUrl } from "../lib/url.js";
 
 const MODE_CLASS = {
   文戏: "mode-drama",
@@ -39,6 +41,7 @@ export default function GeneratedMediaPanel({
   onDeleteJob,
   deletingJobIds = [],
   readOnly = false,
+  onPlayMedia,
 }) {
   const items = [];
   for (const job of jobs) {
@@ -84,6 +87,14 @@ export default function GeneratedMediaPanel({
                       {job.options?.hqFrom ? " · 高清直出" : ""}
                       {job.id === currentJobId ? " · 当前" : ""}
                     </span>
+                    <a
+                      className="media-open-original job-download-btn"
+                      href={apiUrl(`/api/jobs/${job.id}/download`)}
+                      title={`打包下载该任务已生成的 ${(job.results || []).length} 段视频（zip，浏览器直接下载，无需密钥）`}
+                    >
+                      <FolderArchive size={13} />
+                      打包下载（{(job.results || []).length} 段）
+                    </a>
                     <button
                       className="secondary-button compact-action danger-action"
                       disabled={readOnly || busy || deleting}
@@ -102,6 +113,27 @@ export default function GeneratedMediaPanel({
               })}
             </div>
           </details>
+        )}
+        {jobs.length > 0 && (
+          <div className="job-download-bar">
+            <span className="job-download-bar-title">
+              <FolderArchive size={13} />
+              打包下载
+            </span>
+            {jobs
+              .filter((job) => (job.results || []).length > 0)
+              .map((job) => (
+                <a
+                  key={job.id}
+                  className="media-open-original job-download-chip"
+                  href={apiUrl(`/api/jobs/${job.id}/download`)}
+                  title={`把该任务已生成的 ${(job.results || []).length} 段视频打包成 zip 下载（浏览器直接下载，无需密钥）`}
+                >
+                  <FolderArchive size={12} />
+                  {job.id === currentJobId ? "当前任务" : job.id} · {(job.results || []).length} 段
+                </a>
+              ))}
+          </div>
         )}
         {items.length === 0 ? (
           <div className="empty-state tall">
@@ -134,16 +166,35 @@ export default function GeneratedMediaPanel({
                 </div>
                 <div className="media-footer">
                   {result.videoUrl && (
-                    <a
-                      className="media-open-original"
-                      href={mediaUrl(result.videoUrl)}
-                      target="_blank"
-                      rel="noreferrer"
-                      title="按原始分辨率打开视频"
-                    >
-                      <Maximize2 size={13} />
-                      原尺寸打开
-                    </a>
+                    <div className="media-open-row">
+                      <a
+                        className="media-open-original"
+                        href={mediaUrl(result.videoUrl)}
+                        target="_blank"
+                        rel="noreferrer"
+                        title="按原始分辨率打开视频"
+                      >
+                        <Maximize2 size={13} />
+                        原尺寸打开
+                      </a>
+                      {onPlayMedia && (
+                        <button
+                          type="button"
+                          className="secondary-button compact-action"
+                          title="在中间大播放框播放"
+                          onClick={() =>
+                            onPlayMedia({
+                              videoUrl: result.videoUrl,
+                              segmentIndex: result.segmentIndex,
+                              title: `任务 ${job.id} · 片段 ${result.segmentIndex}`,
+                            })
+                          }
+                        >
+                          <Play size={13} />
+                          播放
+                        </button>
+                      )}
+                    </div>
                   )}
                   {result.lastFramePath && onRepairTailFrame && (
                     <div className="media-repair-row">
