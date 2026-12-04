@@ -146,7 +146,7 @@ function assistantToolRunner({ jobId, onDirective, onTool }) {
 
 // 统计（客户端展示用）：token / 缓存命中 / 轮数 / 输出速度 / 上下文占用。
 // 口径如实：token 来自服务端 usage（没有就 0）；上下文按**字符近似**（与 agentSession 一致，非精确 tokenizer）。
-function buildStats(out, startedAt, turns) {
+function buildStats(out, startedAt, turns, ttftMs = 0) {
   const usage = out?.data?.usage || {};
   const session = out?.session || {};
   const prompt = Number(usage.prompt_tokens || 0);
@@ -164,6 +164,8 @@ function buildStats(out, startedAt, turns) {
     totalTokens: prompt + completion,
     cacheHitRate: prompt > 0 ? cached / prompt : 0,
     outputTokensPerSec: elapsedMs > 0 ? completion / (elapsedMs / 1000) : 0,
+    // TTFT＝从发出请求到**第一个字**（正文或思考）出现的毫秒数；没收到增量（对端不支持流式）就为 0。
+    ttftMs: Math.max(0, Number(ttftMs) || 0),
     elapsedMs,
     turns,
     toolRounds: Number(session.toolRounds || 0),
@@ -184,6 +186,13 @@ export async function askAssistant({ text = "", jobId = "", settings = null, onD
   const system = `${baseSystem}\n\n${assistantToolsDoc(String(jobId || "").trim())}`;
   const facts = await buildFacts(s, jobId);
   const turns = (await readHistoryRows()).length + 1;
+  // TTFT：第一个正文/思考增量到达的时刻（与是否转发给客户端无关，单独记）。
+  let ttftMs = 0;
+  const noteFirstToken = (delta) => {
+    if (ttftMs > 0) return;
+    if (!String(delta?.content || "") && !String(delta?.reasoning || "")) return;
+    ttftMs = Math.max(1, Date.now() - startedAt);
+  };
   const out = await askAgent(ASSISTANT_JOB, ASSISTANT_ID, {
     newFacts: [...facts, `【用户问题】\n${question}`],
     system,
@@ -194,8 +203,11 @@ export async function askAssistant({ text = "", jobId = "", settings = null, onD
     sessionKey: "assistant-v3",
     // 流式优先：不少推理模型只在流式响应里给 reasoning（思考过程）；对端不支持 SSE 会自动回退非流式。
     stream: true,
-    // 增量为正文/思考；服务端的 SSE 路由把它们实时推给客户端。
-    onStream: typeof onStream === "function" ? (delta) => onStream(delta) : null,
+    // 增量为正文/思考；既用来记 TTFT，也转发给客户端的进度通道。
+    onStream: (delta) => {
+      noteFirstToken(delta);
+      if (typeof onStream === "function") onStream(delta);
+    },
     // 只读工具 + send_directive（由服务端注入续跑/唤醒）；没有 write_file / run_command。
     toolRunner: assistantToolRunner({ jobId, onDirective, onTool }),
     toolRoundsMax: ASSISTANT_TOOL_ROUNDS,
@@ -205,7 +217,7 @@ export async function askAssistant({ text = "", jobId = "", settings = null, onD
   const answer = String(out.data?.text || "");
   const reasoning = String(out.data?.reasoning || "");
   const toolCalls = Array.isArray(out.session?.toolCalls) ? out.session.toolCalls : [];
-  const stats = buildStats(out, startedAt, turns);
+  const stats = buildStats(out, startedAt, turns, ttftMs);
   await appendHistory({
     at: nowIso(), jobId: String(jobId || ""), question, answer,
     reasoning: reasoning.slice(0, 20000), toolCalls, stats,

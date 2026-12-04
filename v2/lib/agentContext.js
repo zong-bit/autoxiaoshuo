@@ -84,7 +84,9 @@ export function resolveConductorTurnLimit({ agentSettings = {}, override = null,
 export function resolveAgentLimits(agentSettings, agentId) {
   const a = agentSettings && typeof agentSettings === "object" && !Array.isArray(agentSettings) ? agentSettings : {};
   const id = String(agentId || "").trim();
-  const role = id === CONDUCTOR_AGENT_ID ? "conductor" : "default";
+  // 助理（assistant）与总控同一个上下文口径（用户 2026-12-05）：它要能带着整份任务事实回答，
+  //   不能按子 agent 的 128k 软预算把它自己的材料挤掉。设置里改总控额度，助理一起跟随。
+  const role = (id === CONDUCTOR_AGENT_ID || id === "assistant") ? "conductor" : "default";
   const pick = (v, fallback) => {
     const n = Number(v);
     return Number.isFinite(n) && n >= 1000 ? Math.round(n) : fallback;

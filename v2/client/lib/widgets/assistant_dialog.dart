@@ -403,6 +403,9 @@ class _AssistantDialogState extends State<AssistantDialog> {
     if (total > 0 || prompt > 0 || completion > 0) {
       chips.add('总 token ${_fmtInt(total)}（输入 ${_fmtInt(prompt)} / 输出 ${_fmtInt(completion)}）');
     }
+    // TTFT＝第一个字出现花了多久（没收到增量就不显示，避免拿总耗时冒充）。
+    final ttft = _num(s['ttftMs']);
+    if (ttft > 0) chips.add('首字 ${(ttft / 1000).toStringAsFixed(1)}s');
     final hit = _numDouble(s['cacheHitRate']);
     chips.add('缓存命中 ${(hit * 100).toStringAsFixed(1)}%');
     final turns = _num(s['turns']);
@@ -417,19 +420,25 @@ class _AssistantDialogState extends State<AssistantDialog> {
     }
     final rounds = _num(s['toolRounds']);
     if (rounds > 0) chips.add('工具轮数 ${_fmtInt(rounds)}');
+    // 一排显示（用户 2026-12-05）：不再自动换行；放不下时横向滚动，而不是挤成两行。
     return Padding(
       padding: const EdgeInsets.only(top: 8),
-      child: Wrap(spacing: 6, runSpacing: 4, children: [
-        for (final text in chips)
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-            decoration: BoxDecoration(
-              color: scheme.surface,
-              borderRadius: BorderRadius.circular(8),
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(children: [
+          for (var i = 0; i < chips.length; i += 1) ...[
+            if (i > 0) const SizedBox(width: 6),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+              decoration: BoxDecoration(
+                color: scheme.surface,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Text(chips[i], style: TextStyle(fontSize: 10.5, color: scheme.outline)),
             ),
-            child: Text(text, style: TextStyle(fontSize: 10.5, color: scheme.outline)),
-          ),
-      ]),
+          ],
+        ]),
+      ),
     );
   }
 
