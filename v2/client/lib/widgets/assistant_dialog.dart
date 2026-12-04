@@ -4,6 +4,7 @@
 //     输出速度 / 上下文占用；上下文按字符近似，与后端同一口径）。
 //   · 历史独立存 data/_assistant/history.jsonl（与总控对话分开），打开时拉最近若干条。
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../api.dart';
 
@@ -85,7 +86,7 @@ class _AssistantDialogState extends State<AssistantDialog> {
 
   DateTime _lastJump = DateTime.fromMillisecondsSinceEpoch(0);
 
-  // 流式增量可能很密：滚动节流到 120ms，避免每个 token 都排队一帧。
+  // 进度每 350ms 取一次：滚动也节流到 120ms，避免一帧一帧地排队。
   void _streamJump() {
     final now = DateTime.now();
     if (now.difference(_lastJump).inMilliseconds < 120) return;
@@ -105,99 +106,71 @@ class _AssistantDialogState extends State<AssistantDialog> {
       _input.clear();
     });
     _jumpToBottom();
-    var events = 0;
     try {
-      await for (final ev in widget.api.askAssistantStream(text, jobId: widget.jobId ?? '')) {
-        if (!mounted) break;
-        events += 1;
-        final type = (ev['type'] ?? '').toString();
-        if (type == 'delta') {
-          live.text += (ev['content'] ?? '').toString();
-          live.reasoning += (ev['reasoning'] ?? '').toString();
-          setState(() {});
-          _streamJump();
-        } else if (type == 'tool') {
-          final tool = (ev['tool'] ?? '').toString();
-          final args = _asMap(ev['args']);
-          if ((ev['phase'] ?? '') == 'start') {
-            live.toolCalls.add({'tool': tool, 'args': args, 'ok': true, 'error': ''});
-          } else {
-            final idx = live.toolCalls.lastIndexWhere((c) => (c['tool'] ?? '').toString() == tool);
-            if (idx >= 0) {
-              live.toolCalls[idx] = <String, dynamic>{
-                ...live.toolCalls[idx],
-                'ok': ev['ok'] == true,
-                'error': (ev['error'] ?? '').toString(),
-              };
-            }
-          }
-          setState(() {});
-          _streamJump();
-        } else if (type == 'done') {
-          final answer = (ev['answer'] ?? '').toString();
+      String runId;
+      try {
+        runId = await widget.api.startAssistant(text, jobId: widget.jobId ?? '');
+      } on ApiException catch (e) {
+        // 老服务端没有异步接口（404/405）→ 普通提问（一次性返回）。
+        if (e.message.contains('HTTP 4')) {
+          await _fillFromAsk(text, live);
+          return;
+        }
+        rethrow;
+      }
+      if (runId.isEmpty) throw ApiException('服务端没有返回提问 id');
+      final deadline = DateTime.now().add(const Duration(minutes: 8));
+      while (mounted) {
+        if (DateTime.now().isAfter(deadline)) {
+          throw ApiException('等待超过 8 分钟，已停止刷新（回答可能仍在后台生成）');
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 350));
+        if (!mounted) return;
+        final p = await widget.api.assistantProgress(runId);
+        live.text = (p['content'] ?? '').toString();
+        live.reasoning = (p['reasoning'] ?? '').toString();
+        final tools = p['toolCalls'];
+        if (tools is List) live.toolCalls = _asMaps(tools);
+        setState(() {});
+        _streamJump();
+        if (p['done'] == true) {
+          final result = _asMap(p['result']);
+          final answer = (result['answer'] ?? '').toString();
           if (answer.isNotEmpty) live.text = answer;
-          final fullReasoning = (ev['reasoning'] ?? '').toString();
+          final fullReasoning = (result['reasoning'] ?? '').toString();
           if (fullReasoning.length > live.reasoning.length) live.reasoning = fullReasoning;
-          if (ev['toolCalls'] is List) {
-            live.toolCalls
-              ..clear()
-              ..addAll(_asMaps(ev['toolCalls']));
-          }
-          live.stats = _asMap(ev['stats']);
-          if (ev['ok'] == false) _error = (ev['error'] ?? '助理调用失败').toString();
-          if (live.text.trim().isEmpty) live.text = '（助理没有返回内容）';
-          setState(() => _sending = false);
-          _jumpToBottom();
-        } else if (type == 'error') {
-          _error = '提问失败：${ev['error'] ?? '未知错误'}';
+          if (result['toolCalls'] is List) live.toolCalls = _asMaps(result['toolCalls']);
+          live.stats = _asMap(result['stats']);
+          if (result['ok'] == false) _error = (result['error'] ?? '助理调用失败').toString();
+          if ((p['error'] ?? '').toString().isNotEmpty) _error = '提问失败：${p['error']}';
+          if (live.text.trim().isEmpty) live.text = _error.isNotEmpty ? '（没有拿到回复：$_error）' : '（助理没有返回内容）';
+          break;
         }
       }
       if (!mounted) return;
-      // 老服务端没有 SSE 路由（或一条事件都没收到）→ 回退普通提问。
-      if (events == 0) {
-        final body = await widget.api.askAssistant(text, jobId: widget.jobId ?? '');
-        if (!mounted) return;
-        live.text = (body['answer'] ?? '').toString().isEmpty ? '（助理没有返回内容）' : (body['answer'] ?? '').toString();
-        live.reasoning = (body['reasoning'] ?? '').toString();
-        live.toolCalls
-          ..clear()
-          ..addAll(_asMaps(body['toolCalls']));
-        live.stats = _asMap(body['stats']);
-        setState(() => _sending = false);
-        _jumpToBottom();
-      } else if (live.text.trim().isEmpty && _error.isEmpty) {
-        live.text = '（助理没有返回内容）';
-        setState(() {});
-      }
-      // 连接提前结束（没收到 done）也要把"发送中"收掉，别让进度条一直转。
-      if (_sending) setState(() => _sending = false);
+      setState(() => _sending = false);
+      _jumpToBottom();
     } catch (e) {
       if (!mounted) return;
-      // 老服务端没有 /ask/stream（404/405）：回退普通提问；一条增量都没收到才回退，
-      //   避免 send_directive 中途断线被重发成两条指令。
-      if (events == 0 && e is ApiException && e.message.contains('HTTP 4')) {
-        try {
-          final body = await widget.api.askAssistant(text, jobId: widget.jobId ?? '');
-          if (!mounted) return;
-          live.text = (body['answer'] ?? '').toString().isEmpty ? '（助理没有返回内容）' : (body['answer'] ?? '').toString();
-          live.reasoning = (body['reasoning'] ?? '').toString();
-          live.toolCalls
-            ..clear()
-            ..addAll(_asMaps(body['toolCalls']));
-          live.stats = _asMap(body['stats']);
-          setState(() => _sending = false);
-          _jumpToBottom();
-          return;
-        } catch (_) {
-          // 回退也失败：走下面的错误提示
-        }
-      }
       setState(() {
         _error = '提问失败：$e';
         _sending = false;
         if (live.text.trim().isEmpty) live.text = '（没有收到回复：$_error）';
       });
     }
+  }
+
+  // 老服务端回退路径：一次性拿完整回答（与异步路径同一套展示字段）。
+  Future<void> _fillFromAsk(String text, _Msg live) async {
+    final body = await widget.api.askAssistant(text, jobId: widget.jobId ?? '');
+    if (!mounted) return;
+    live.text = (body['answer'] ?? '').toString().isEmpty ? '（助理没有返回内容）' : (body['answer'] ?? '').toString();
+    live.reasoning = (body['reasoning'] ?? '').toString();
+    final tools = body['toolCalls'];
+    if (tools is List) live.toolCalls = _asMaps(tools);
+    live.stats = _asMap(body['stats']);
+    setState(() => _sending = false);
+    _jumpToBottom();
   }
 
   @override
@@ -262,17 +235,30 @@ class _AssistantDialogState extends State<AssistantDialog> {
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
               child: Row(children: [
                 Expanded(
-                  child: TextField(
-                    controller: _input,
-                    minLines: 1,
-                    maxLines: 4,
-                    enabled: !_sending,
-                    decoration: const InputDecoration(
-                      hintText: '问情况 / 让助理把要求转达总控；回车发送',
-                      isDense: true,
-                      border: OutlineInputBorder(),
+                  // 多行输入框默认回车换行；这里拦住**裸回车**用来发送，Shift+回车仍可换行。
+                  child: Shortcuts(
+                    shortcuts: const <ShortcutActivator, Intent>{
+                      SingleActivator(LogicalKeyboardKey.enter): _SendIntent(),
+                    },
+                    child: Actions(
+                      actions: <Type, Action<Intent>>{
+                        _SendIntent: CallbackAction<_SendIntent>(onInvoke: (_) {
+                          _send();
+                          return null;
+                        }),
+                      },
+                      child: TextField(
+                        controller: _input,
+                        minLines: 1,
+                        maxLines: 4,
+                        enabled: !_sending,
+                        decoration: const InputDecoration(
+                          hintText: '问情况 / 让助理把要求转达总控；回车发送，Shift+回车换行',
+                          isDense: true,
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
                     ),
-                    onSubmitted: (_) => _send(),
                   ),
                 ),
                 const SizedBox(width: 8),
@@ -383,16 +369,29 @@ class _AssistantDialogState extends State<AssistantDialog> {
     final tool = (c['tool'] ?? '').toString();
     final args = c['args'];
     final err = (c['error'] ?? '').toString();
-    String argText = '';
+    final label = switch (tool) {
+      'read_file' => '读文件',
+      'list_dir' => '看目录',
+      'read_state' => '看产物',
+      'list_state' => '列出产物',
+      'read_skill' => '看规范',
+      'send_directive' => '给总控下指令',
+      _ => '查询',
+    };
+    // 只给人看得懂的部分：文件名/指令原文，不把字段名与整串参数摊出来。
+    String detail = '';
     if (args is Map && args.isNotEmpty) {
-      final parts = <String>[];
-      args.forEach((k, v) {
-        final s = v is String ? v : v.toString();
-        parts.add('$k=${s.length > 60 ? '${s.substring(0, 60)}…' : s}');
-      });
-      argText = parts.join(', ');
+      if (tool == 'send_directive') {
+        detail = (args['text'] ?? args['directive'] ?? '').toString();
+      } else {
+        final raw = (args['path'] ?? args['name'] ?? '').toString();
+        final parts = raw.split(RegExp(r'[\\/]')).where((s) => s.isNotEmpty).toList();
+        detail = parts.isEmpty ? '' : parts.last;
+      }
+      if (detail.length > 48) detail = '${detail.substring(0, 48)}…';
     }
-    return argText.isEmpty ? '$tool${err.isEmpty ? '' : '（$err）'}' : '$tool($argText)${err.isEmpty ? '' : '（$err）'}';
+    final head = detail.isEmpty ? label : '$label（$detail）';
+    return err.isEmpty ? head : '$head：$err';
   }
 
   // 统计：总 token / 缓存命中 / 对话轮次 / 输出速度 / 上下文占用（字符近似）。
@@ -449,15 +448,21 @@ class _AssistantDialogState extends State<AssistantDialog> {
   }
 }
 
+// 裸回车＝发送（Shift+回车留给换行）。
+class _SendIntent extends Intent {
+  const _SendIntent();
+}
+
 class _Msg {
   _Msg({
     required this.text,
     required this.mine,
     this.at = '',
     this.reasoning = '',
-    this.toolCalls = const [],
-    this.stats = const {},
-  });
+    List<Map<String, dynamic>> toolCalls = const [],
+    Map<String, dynamic> stats = const {},
+  })  : toolCalls = List<Map<String, dynamic>>.of(toolCalls),
+        stats = Map<String, dynamic>.of(stats);
   // 流式回复会就地追加正文/思考/工具调用，所以这几个是可变的（其余展示字段不变）。
   String text;
   final bool mine;

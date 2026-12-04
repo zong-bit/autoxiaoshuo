@@ -144,6 +144,17 @@ const isRunning = (id) => RUNNING.has(id);
 const WAKE = new Set();
 function markWake(jobId) { if (jobId) WAKE.add(jobId); }
 
+// 助理异步运行（网页端拿不到流式响应体 → 客户端 start + 轮询 progress，边写边看）。
+//   id → { at, done, error, content, reasoning, toolCalls, result }；10 分钟没动过的清掉。
+const ASSISTANT_RUNS = new Map();
+const ASSISTANT_RUN_TTL_MS = 10 * 60 * 1000;
+function sweepAssistantRuns() {
+  const now = Date.now();
+  for (const [id, run] of ASSISTANT_RUNS) {
+    if (now - Number(run?.at || 0) > ASSISTANT_RUN_TTL_MS) ASSISTANT_RUNS.delete(id);
+  }
+}
+
 // —— 看护（用户 2026-10-25 定；2026-11-20 收窄为**崩溃恢复**）——
 //   场景：服务重启 / 进程被杀 / 任务跑到一半没人接 → 没有报错、没有确认卡、也没有在跑的任务，就那么停着。
 //   **不再承担"存活"职责**：准备由 scheduler 连续推进；总控等准备/等任务由事件（准备完/任务完/新段）叫醒。
@@ -1995,60 +2006,83 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 500, { ok: false, error: String(error?.message || error) });
         }
       }
-      // POST /api/assistant/ask/stream → SSE：边生成边推「思考增量 / 正文增量 / 工具调用 / 完成统计」。
-      //   事件统一为 `data: {"type":"...", ...}`；done 里带与普通 ask 完全一致的结果（客户端可整体替换）。
-      if (parts[2] === "ask" && parts[3] === "stream" && parts.length === 4 && method === "POST") {
+      // POST /api/assistant/start → 异步开一轮问答，立刻返回 { id }。
+      //   为什么不用 SSE：**网页端的 HTTP 实现拿不到增量响应体**（XHR 要等整包返回），
+      //   所以改成"启动 + 轮询 progress"，网页/桌面同一套，效果就是边写边看。
+      if (parts[2] === "start" && parts.length === 3 && method === "POST") {
         let body = {};
         try {
           body = JSON.parse((await readBody(req)).toString("utf8") || "{}");
         } catch {
           return sendJson(res, 400, { ok: false, error: "请求体不是合法 JSON" });
         }
+        sweepAssistantRuns();
         const jobId = String(body?.jobId || "").trim();
-        res.writeHead(200, {
-          "Content-Type": "text/event-stream; charset=utf-8",
-          "Cache-Control": "no-cache, no-transform",
-          Connection: "keep-alive",
-          "X-Accel-Buffering": "no",
-        });
-        let closed = false;
-        const writeEvent = (obj) => {
-          if (closed) return;
-          try { res.write(`data: ${JSON.stringify(obj)}\n\n`); } catch { closed = true; }
+        const id = `asst-${crypto.randomBytes(6).toString("hex")}`;
+        const run = {
+          id, at: Date.now(), done: false, error: "",
+          content: "", reasoning: "", toolCalls: [], result: null,
         };
-        const heartbeat = setInterval(() => {
-          if (closed) return;
-          try { res.write(": ping\n\n"); } catch { closed = true; }
-        }, 15_000);
-        heartbeat.unref?.();
-        // 监听 **res** 的 close（连接断开），不要监听 req：POST 的请求体读完后 req 会正常 close，
-        //   那会在还没开始推流时就把 closed 置真（实测会一条事件都发不出去）。
-        const abort = new AbortController();
-        res.on("close", () => { closed = true; clearInterval(heartbeat); abort.abort(); });
-        try {
-          const out = await askAssistant({
-            text: String(body?.text || ""),
-            jobId,
-            settings: await loadSettings(),
-            onDirective: jobId
-              ? async (directiveText) => (await deliverDirective(jobId, directiveText, "assistant")).body
-              : null,
-            onStream: (delta) => {
-              const content = String(delta?.content || "");
-              const reasoning = String(delta?.reasoning || "");
-              if (content || reasoning) writeEvent({ type: "delta", content, reasoning });
-            },
-            onTool: (evt) => writeEvent({ type: "tool", ...evt }),
-            signal: abort.signal,
-          });
-          writeEvent({ type: "done", ...out });
-        } catch (error) {
-          writeEvent({ type: "error", error: String(error?.message || error) });
-        } finally {
-          clearInterval(heartbeat);
-          if (!closed) { try { res.end(); } catch { /* 连接已断 */ } }
-        }
-        return;
+        ASSISTANT_RUNS.set(id, run);
+        void (async () => {
+          try {
+            const out = await askAssistant({
+              text: String(body?.text || ""),
+              jobId,
+              settings: await loadSettings(),
+              onDirective: jobId
+                ? async (directiveText) => (await deliverDirective(jobId, directiveText, "assistant")).body
+                : null,
+              onStream: (delta) => {
+                const content = String(delta?.content || "");
+                const reasoning = String(delta?.reasoning || "");
+                if (content) run.content += content;
+                if (reasoning) run.reasoning += reasoning;
+                run.at = Date.now();
+              },
+              onTool: (evt) => {
+                if (evt?.phase === "start") {
+                  run.toolCalls.push({ tool: String(evt.tool || ""), args: evt.args || {}, ok: true, error: "" });
+                } else {
+                  const idx = run.toolCalls.map((c) => c.tool).lastIndexOf(String(evt?.tool || ""));
+                  if (idx >= 0) {
+                    run.toolCalls[idx] = {
+                      ...run.toolCalls[idx],
+                      ok: evt?.ok !== false,
+                      error: evt?.ok === false ? String(evt?.error || "") : "",
+                    };
+                  }
+                }
+                run.at = Date.now();
+              },
+            });
+            run.result = out;
+            if (out?.ok === false) run.error = String(out.error || "助理调用失败");
+            if (Array.isArray(out?.toolCalls)) run.toolCalls = out.toolCalls;
+            run.done = true;
+            run.at = Date.now();
+          } catch (error) {
+            run.error = String(error?.message || error);
+            run.done = true;
+            run.at = Date.now();
+          }
+        })();
+        return sendJson(res, 200, { ok: true, id });
+      }
+      // GET /api/assistant/progress?id=… → 这一轮的最新进度（正文/思考/工具/是否完成/最终结果）。
+      if (parts[2] === "progress" && parts.length === 3 && (method === "GET" || method === "HEAD")) {
+        const id = String(url.searchParams.get("id") || "").trim();
+        const run = ASSISTANT_RUNS.get(id);
+        if (!run) return sendJson(res, 404, { ok: false, error: "没有这次提问（可能已过期，请重新发送）" });
+        return sendJson(res, 200, {
+          ok: true, id,
+          done: run.done === true,
+          content: run.content,
+          reasoning: run.reasoning,
+          toolCalls: run.toolCalls,
+          error: run.error,
+          result: run.done ? run.result : null,
+        });
       }
       return sendJson(res, 405, { ok: false, error: `assistant 接口不支持 ${method} ${url.pathname}` });
     }

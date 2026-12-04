@@ -190,8 +190,8 @@ export async function askAssistant({ text = "", jobId = "", settings = null, onD
     settings: s,
     // 客户端断开（关掉对话窗）→ 立刻停这一轮，不在后台空烧 token。
     signal,
-    // 换会话键：旧版会话的 system 只有"无工具"，模型读不到新工具协议；新键让 system 重新写入。
-    sessionKey: "assistant-v2",
+    // 换会话键：system 只在会话首条写一次；改口径（说人话/工具协议）必须换键才会重新写入。
+    sessionKey: "assistant-v3",
     // 流式优先：不少推理模型只在流式响应里给 reasoning（思考过程）；对端不支持 SSE 会自动回退非流式。
     stream: true,
     // 增量为正文/思考；服务端的 SSE 路由把它们实时推给客户端。

@@ -759,46 +759,15 @@ class Api {
 
   // —— 只读助理（对话）：服务端权限硬限制为只读（不挂工具），这里只发问题、收回答 ——
   // 回答由 LLM 生成，可能比普通接口慢：单独放宽到 5 分钟（普通写接口是 60 秒）。
-  // 助理流式提问（SSE）：逐条给出 {type:"delta"|"tool"|"done"|"error", ...}。
-  //   delta：正文/思考增量；tool：工具调用开始/结束；done：与普通 ask 同形的完整结果；error：错误原文。
-  Stream<Map<String, dynamic>> askAssistantStream(String text, {String jobId = ''}) async* {
-    final req = http.Request('POST', _uri(['api', 'assistant', 'ask', 'stream']));
-    req.headers.addAll(_headers(json: true));
-    req.body = jsonEncode({'text': text, 'jobId': jobId});
-    http.StreamedResponse res;
-    try {
-      res = await _client.send(req).timeout(const Duration(seconds: 30));
-    } catch (e) {
-      throw ApiException('无法连接服务端 $base：$e');
-    }
-    if (res.statusCode != 200) {
-      final bodyText = await res.stream.bytesToString();
-      String message = 'HTTP ${res.statusCode}';
-      try {
-        final decoded = jsonDecode(bodyText);
-        if (decoded is Map && decoded['error'] != null) message = decoded['error'].toString();
-      } catch (_) {
-        // 非 JSON 错误体：保留 HTTP 状态码
-      }
-      throw ApiException(message);
-    }
-    await for (final line in res.stream.transform(utf8.decoder).transform(const LineSplitter())) {
-      final s = line.trim();
-      if (!s.startsWith('data:')) continue;
-      final raw = s.substring(5).trim();
-      if (raw.isEmpty) continue;
-      try {
-        final decoded = jsonDecode(raw);
-        if (decoded is Map<String, dynamic>) {
-          yield decoded;
-        } else if (decoded is Map) {
-          yield Map<String, dynamic>.from(decoded);
-        }
-      } catch (_) {
-        // 单条坏事件跳过，不拖垮整条流
-      }
-    }
+  // 助理「启动 + 轮询」：网页端 XHR 拿不到流式响应体，所以由服务端在后台跑，
+  //   客户端每几百毫秒取一次进度——体验就是边写边看（正文/思考/工具调用都实时更新）。
+  Future<String> startAssistant(String text, {String jobId = ''}) async {
+    final body = await _postJson(_uri(['api', 'assistant', 'start']), {'text': text, 'jobId': jobId});
+    return (body['id'] ?? '').toString();
   }
+
+  Future<Map<String, dynamic>> assistantProgress(String id) async =>
+      _get(_uri(['api', 'assistant', 'progress'], query: {'id': id}));
 
   // 助理提问：回 { ok, answer, reasoning, toolCalls, stats }。
   // reasoning＝模型思考过程；toolCalls＝本轮工具调用记录；stats＝token/缓存/轮数/速度/上下文。
