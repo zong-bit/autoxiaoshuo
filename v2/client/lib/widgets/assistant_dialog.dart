@@ -173,7 +173,25 @@ class _AssistantDialogState extends State<AssistantDialog> {
       if (_sending) setState(() => _sending = false);
     } catch (e) {
       if (!mounted) return;
-      // 已经收到增量就不重发（send_directive 有副作用，重发可能重复下指令）。
+      // 老服务端没有 /ask/stream（404/405）：回退普通提问；一条增量都没收到才回退，
+      //   避免 send_directive 中途断线被重发成两条指令。
+      if (events == 0 && e is ApiException && e.message.contains('HTTP 4')) {
+        try {
+          final body = await widget.api.askAssistant(text, jobId: widget.jobId ?? '');
+          if (!mounted) return;
+          live.text = (body['answer'] ?? '').toString().isEmpty ? '（助理没有返回内容）' : (body['answer'] ?? '').toString();
+          live.reasoning = (body['reasoning'] ?? '').toString();
+          live.toolCalls
+            ..clear()
+            ..addAll(_asMaps(body['toolCalls']));
+          live.stats = _asMap(body['stats']);
+          setState(() => _sending = false);
+          _jumpToBottom();
+          return;
+        } catch (_) {
+          // 回退也失败：走下面的错误提示
+        }
+      }
       setState(() {
         _error = '提问失败：$e';
         _sending = false;
