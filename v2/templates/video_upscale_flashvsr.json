@@ -1,0 +1,36 @@
+{
+  "1": {
+    "inputs": { "file": "REPLACE_VIDEO.mp4" },
+    "class_type": "LoadVideo",
+    "_meta": { "title": "加载待修复视频" }
+  },
+  "2": {
+    "inputs": { "video": ["1", 0] },
+    "class_type": "GetVideoComponents",
+    "_meta": { "title": "拆出视频帧" }
+  },
+  "3": {
+    "inputs": {
+      "frames": ["2", 0],
+      "model": "FlashVSR-v1.1",
+      "mode": "tiny-long",
+      "scale": 3,
+      "tiled_vae": true,
+      "tiled_dit": true,
+      "unload_dit": false,
+      "seed": 42
+    },
+    "class_type": "FlashVSRNode",
+    "_meta": { "title": "FlashVSR（快速修复/放大）" }
+  },
+  "4": {
+    "inputs": { "images": ["3", 0], "fps": 24 },
+    "class_type": "CreateVideo",
+    "_meta": { "title": "合成视频（无音轨）" }
+  },
+  "5": {
+    "inputs": { "video": ["4", 0], "filename_prefix": "v2fix/flashvsr", "format": "mp4" },
+    "class_type": "SaveVideo",
+    "_meta": { "title": "保存修复片段" }
+  }
+}

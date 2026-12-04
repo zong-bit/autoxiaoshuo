@@ -1,0 +1,393 @@
+{
+  "6": {
+    "inputs": {
+      "clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+      "type": "minimax",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": { "title": "CLIP nvfp4_awq" }
+  },
+  "7": {
+    "inputs": {
+      "unet_name": "minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": { "title": "融合模型 hybrid b25-49 int8" }
+  },
+  "8": {
+    "inputs": {
+      "model": ["7", 0],
+      "lora_name": "MysticXXX_MMH3-V4.safetensors",
+      "strength_model": 0.5
+    },
+    "class_type": "LoraLoaderModelOnly",
+    "_meta": { "title": "文戏LoRA(文戏/武戏动态)" }
+  },
+  "802": {
+    "inputs": {
+      "model": ["8", 0],
+      "lora_name": "minimax_h3_turbo_v4_step600_ema_pruned_comfyui.safetensors",
+      "strength_model": 1
+    },
+    "class_type": "LoraLoaderModelOnly",
+    "_meta": { "title": "turbo_v4 LoRA" }
+  },
+  "806": {
+    "inputs": {
+      "model": ["802", 0],
+      "lora_name": "wushu_spatial_physics_v2_1000_pruned.safetensors",
+      "strength_model": 0.3
+    },
+    "class_type": "LoraLoaderModelOnly",
+    "_meta": { "title": "武戏LoRA(文戏时旁路)" }
+  },
+  "803": {
+    "inputs": {
+      "model": ["806", 0],
+      "head_chunks": 2
+    },
+    "class_type": "MiniMaxLowVRAMAttention",
+    "_meta": { "title": "低显存注意力 chunk=2" }
+  },
+  "804": {
+    "inputs": {
+      "model": ["803", 0],
+      "chunks": 2,
+      "seq_threshold": 4096
+    },
+    "class_type": "MiniMaxChunkFeedForward",
+    "_meta": { "title": "分块FFN 2×4096" }
+  },
+  "9": {
+    "inputs": {
+      "model": ["804", 0],
+      "attention": "pytorch attention"
+    },
+    "class_type": "ModelAttentionBackend",
+    "_meta": { "title": "注意力后端 pytorch" }
+  },
+  "805": {
+    "inputs": {
+      "model": ["9", 0]
+    },
+    "class_type": "MiniMaxH3MemoryEfficientSageAttentionPatch",
+    "_meta": { "title": "显存高效注意力" }
+  },
+  "13": {
+    "inputs": {
+      "vae_name": "minimax_h3_video_vae_fp16.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": { "title": "视频VAE fp16" }
+  },
+  "14": {
+    "inputs": {
+      "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": { "title": "音频VAE fp32" }
+  },
+  "26": {
+    "inputs": {
+      "aspect_ratio": "16:9 (Widescreen)",
+      "megapixels": 0.5,
+      "multiple": 32
+    },
+    "class_type": "ResolutionSelector",
+    "_meta": { "title": "草稿分辨率 0.5MP(文戏)/0.6(武戏)" }
+  },
+  "27": {
+    "inputs": {
+      "aspect_ratio": "16:9 (Widescreen)",
+      "megapixels": 0.9,
+      "multiple": 32
+    },
+    "class_type": "ResolutionSelector",
+    "_meta": { "title": "精修分辨率(兼容保留)" }
+  },
+  "143": {
+    "inputs": {
+      "value": 10
+    },
+    "class_type": "PrimitiveFloat",
+    "_meta": { "title": "时长(秒)" }
+  },
+  "150": {
+    "inputs": {
+      "expression": "max(5, round(a * 24)) + (5 - (max(5, round(a * 24)) % 17)) % 17",
+      "values.a": ["143", 0]
+    },
+    "class_type": "ComfyMathExpression",
+    "_meta": { "title": "帧数(17g+5网格)" }
+  },
+  "151": {
+    "inputs": {
+      "value": ""
+    },
+    "class_type": "PrimitiveStringMultiline",
+    "_meta": { "title": "分段提示词" }
+  },
+  "18": {
+    "inputs": {
+      "audio": ""
+    },
+    "class_type": "LoadAudio",
+    "_meta": { "title": "参考音频(人声固定)" }
+  },
+  "960": {
+    "inputs": {
+      "clip": ["6", 0],
+      "vae": ["13", 0],
+      "audio_vae": ["14", 0],
+      "prompt": ["151", 0],
+      "width": ["26", 0],
+      "height": ["26", 1],
+      "length": ["150", 1],
+      "ref_image_size": "match",
+      "ref_audios.ref_audio_0": ["18", 0]
+    },
+    "class_type": "MiniMaxH3ReferenceToVideo",
+    "_meta": { "title": "条件注入(参考图/音频/提示词→positive+潜空间)" }
+  },
+  "970": {
+    "inputs": {
+      "video": "",
+      "force_rate": 24,
+      "custom_width": 0,
+      "custom_height": 0,
+      "frame_load_cap": 0,
+      "skip_first_frames": 0,
+      "select_every_nth": 1,
+      "format": "None"
+    },
+    "class_type": "VHS_LoadVideo",
+    "_meta": { "title": "上一段成片(接续上下文)" }
+  },
+  "59": {
+    "inputs": {
+      "conditioning": ["960", 0],
+      "vae": ["13", 0],
+      "latent": ["960", 1],
+      "context_frames": ["970", 0],
+      "audio_vae": ["14", 0],
+      "context_audio": ["970", 2],
+      "context_length": "22",
+      "audio_context_length": 24
+    },
+    "class_type": "MiniMaxH3MotionContext",
+    "_meta": { "title": "运动上下文接续" }
+  },
+  "19": {
+    "inputs": {
+      "noise_seed": 1000727438930488
+    },
+    "class_type": "RandomNoise",
+    "_meta": { "title": "草稿噪声(固定种子)" }
+  },
+  "20": {
+    "inputs": {
+      "noise_seed": 202608200001
+    },
+    "class_type": "RandomNoise",
+    "_meta": { "title": "精修噪声(固定种子)" }
+  },
+  "21": {
+    "inputs": {
+      "sampler_name": "euler"
+    },
+    "class_type": "KSamplerSelect",
+    "_meta": { "title": "采样器" }
+  },
+  "22": {
+    "inputs": {
+      "scheduler": "beta",
+      "steps": 10,
+      "denoise": 1,
+      "model": ["805", 0]
+    },
+    "class_type": "BasicScheduler",
+    "_meta": { "title": "草稿调度 10步" }
+  },
+  "23": {
+    "inputs": {
+      "scheduler": "beta",
+      "steps": 2,
+      "denoise": 0.2,
+      "model": ["805", 0]
+    },
+    "class_type": "BasicScheduler",
+    "_meta": { "title": "精修调度 2步/0.2" }
+  },
+  "807": {
+    "inputs": {
+      "sigmas": ["22", 0],
+      "steps": 1,
+      "start_at_sigma": 0.75,
+      "end_at_sigma": 0.7,
+      "spacing": "cosine"
+    },
+    "class_type": "ExtendIntermediateSigmas",
+    "_meta": { "title": "草稿中间sigma扩展" }
+  },
+  "808": {
+    "inputs": {
+      "sigmas": ["807", 0],
+      "extra_steps": 1,
+      "start_at_sigma": 0.7,
+      "end_at_sigma": 0,
+      "spacing": "cosine"
+    },
+    "class_type": "H3SigmaRefiner",
+    "_meta": { "title": "草稿Sigma细化(挂草稿采样器前)" }
+  },
+  "36": {
+    "inputs": {
+      "model": ["805", 0],
+      "conditioning": ["59", 0]
+    },
+    "class_type": "BasicGuider",
+    "_meta": { "title": "草稿Guider(带接续)" }
+  },
+  "37": {
+    "inputs": {
+      "noise": ["19", 0],
+      "guider": ["36", 0],
+      "sampler": ["21", 0],
+      "sigmas": ["808", 0],
+      "latent_image": ["960", 1]
+    },
+    "class_type": "SamplerCustomAdvanced",
+    "_meta": { "title": "草稿采样 10步(带Sigma细化)" }
+  },
+  "38": {
+    "inputs": {
+      "samples": ["37", 0],
+      "vae": ["13", 0]
+    },
+    "class_type": "VAEDecode",
+    "_meta": { "title": "草稿解码" }
+  },
+  "39": {
+    "inputs": {
+      "samples": ["37", 0],
+      "vae": ["14", 0]
+    },
+    "class_type": "VAEDecodeAudio",
+    "_meta": { "title": "草稿解码音频" }
+  },
+  "809": {
+    "inputs": {
+      "av_latent": ["37", 1]
+    },
+    "class_type": "LTXVSeparateAVLatent",
+    "_meta": { "title": "分离AV潜空间(取denoised)" }
+  },
+  "810": {
+    "inputs": {
+      "latent": ["809", 0],
+      "model_name": "minimax_h3_latent_upscaler_3d_fp16.safetensors",
+      "mode": "scale by multiplier",
+      "mode.scale": 1.5,
+      "align": 32,
+      "enable_temporal_chunking": false,
+      "force_unload": false,
+      "device": "cuda",
+      "precision": "fp16"
+    },
+    "class_type": "MinimaxH3LatentUpscaler3D",
+    "_meta": { "title": "潜空间3D放大 1.5x" }
+  },
+  "811": {
+    "inputs": {
+      "video_latent": ["810", 0],
+      "audio_latent": ["809", 1]
+    },
+    "class_type": "LTXVConcatAVLatent",
+    "_meta": { "title": "合并AV潜空间" }
+  },
+  "44": {
+    "inputs": {
+      "model": ["805", 0],
+      "conditioning": ["960", 0]
+    },
+    "class_type": "BasicGuider",
+    "_meta": { "title": "精修Guider(参考注入)" }
+  },
+  "45": {
+    "inputs": {
+      "noise": ["20", 0],
+      "guider": ["44", 0],
+      "sampler": ["21", 0],
+      "sigmas": ["23", 0],
+      "latent_image": ["811", 0]
+    },
+    "class_type": "SamplerCustomAdvanced",
+    "_meta": { "title": "精修采样 2步/0.2" }
+  },
+  "46": {
+    "inputs": {
+      "samples": ["45", 0],
+      "vae": ["13", 0]
+    },
+    "class_type": "VAEDecode",
+    "_meta": { "title": "精修解码" }
+  },
+  "47": {
+    "inputs": {
+      "samples": ["45", 0],
+      "vae": ["14", 0]
+    },
+    "class_type": "VAEDecodeAudio",
+    "_meta": { "title": "精修解码音频" }
+  },
+  "72": {
+    "inputs": {
+      "images": ["46", 0],
+      "audio": ["47", 0],
+      "trim_frames": ["59", 1],
+      "fps": 24,
+      "match_tail": true
+    },
+    "class_type": "MiniMaxH3MotionContextTrim",
+    "_meta": { "title": "裁掉衔接帧" }
+  },
+  "48": {
+    "inputs": {
+      "frame_rate": 24,
+      "loop_count": 0,
+      "filename_prefix": "MiniMaxH3/segment",
+      "format": "video/h264-mp4",
+      "pix_fmt": "yuv420p",
+      "crf": 19,
+      "save_metadata": true,
+      "trim_to_audio": false,
+      "pingpong": false,
+      "save_output": true,
+      "images": ["72", 0],
+      "audio": ["72", 1]
+    },
+    "class_type": "VHS_VideoCombine",
+    "_meta": { "title": "保存成片" }
+  },
+  "164": {
+    "inputs": {
+      "video_path": "",
+      "images": ["46", 0]
+    },
+    "class_type": "FirstFrameLastFrameExtractor",
+    "_meta": { "title": "首尾帧提取" }
+  },
+  "165": {
+    "inputs": {
+      "filename_prefix": "MiniMaxH3/tail",
+      "format": "png",
+      "format.bit_depth": "8-bit",
+      "format.input_color_space": "sRGB",
+      "images": ["164", 1]
+    },
+    "class_type": "SaveImageAdvanced",
+    "_meta": { "title": "保存尾帧" }
+  }
+}

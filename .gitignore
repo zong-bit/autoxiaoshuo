@@ -36,6 +36,40 @@ client_flutter/.dart_tool/
 client_flutter/installer_output/
 .pub_cache/
 
+# v2 自动备份（段重构前的整段备份，含成片视频，体积可达数 GB）：不入库。
+v2/backups/
+
+# v2 根目录的运行期残留（不是源码；真实任务数据在 v2/data/<job>/，已被 data/ 排除）
+v2/segments/
+v2/scene3d/
+v2/tasks/
+v2/locks/
+v2/logs/
+v2/tmp*
+v2/story.txt
+v2/roles.json
+v2/scenes.json
+v2/props.json
+v2/script.json
+v2/dialogue.json
+v2/gates.json
+v2/client-macos-src.zip
+v2/v2/
+
+# v2 本地配置（含 API Key / 内网地址等个人信息）：**绝不入库**。
+# 首次启动 / 首次设置时由服务端自动生成 v2/settings.json；结构参考 v2/settings.example.json。
+v2/settings.json
+v2/settings.json.tmp-*
+
+# v2 客户端构建产物与依赖缓存
+v2/client/build/
+v2/client/.dart_tool/
+v2/client/installer_output/
+
+# 一键安装脚本下载的运行时（体积大，不入库）
+v2/tools/blender/
+v2/tools/ComfyUI/
+
 # 巡检/调试临时产物（巡检任务会生成 _patrol_*.json；根目录零散手写脚本）
 _patrol_*.json
 autoxiaoshuo_jobs_dump.json

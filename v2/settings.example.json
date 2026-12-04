@@ -1,0 +1,74 @@
+{
+  "setup": { "done": false, "mode": "single" },
+  "llm": {
+    "nodes": [
+      {
+        "id": "llm-main",
+        "name": "主推理端",
+        "enabled": true,
+        "primary": true,
+        "baseUrl": "http://127.0.0.1:1234/v1",
+        "apiKey": "",
+        "apiFormat": "openai",
+        "model": "your-model-name",
+        "logicModel": "",
+        "maxConcurrency": 4,
+        "timeoutMs": 1800000,
+        "maxTokens": 32768,
+        "supportsImages": true,
+        "dropImages": false,
+        "agents": [],
+        "priority": 0
+      }
+    ],
+    "temperature": 0.7,
+    "disableThinking": false,
+    "mainReasoning": true,
+    "logicReasoning": true,
+    "thinkingBudgetTokens": 10000
+  },
+  "compute": {
+    "nodes": [
+      {
+        "id": "node-1",
+        "name": "默认算力节点",
+        "baseUrl": "http://127.0.0.1:8188",
+        "roles": ["draft", "final", "image"],
+        "enabled": true,
+        "maxConcurrency": 1
+      }
+    ],
+    "allowRenderWhileLlmBusy": false,
+    "draftSilentWindowMs": 0,
+    "blenderSameHost": true
+  },
+  "generation": {
+    "fps": 24,
+    "templatesDir": "",
+    "templates": {
+      "draft": "minimax_h3_hybrid.json",
+      "final": "minimax_h3_ultimate.json",
+      "combat": "minimax_h3_combat.json"
+    }
+  },
+  "previs": { "enabled": false, "provider": "off", "blenderPath": "" },
+  "security": { "apiToken": "", "host": "" },
+  "strata": {
+    "enabled": false,
+    "pythonPath": "",
+    "launcherPath": "",
+    "modelPath": "",
+    "dataDir": "",
+    "profilePath": "",
+    "engineLogPath": "",
+    "serviceLogPath": "",
+    "port": 8081,
+    "access": "local",
+    "apiKey": "",
+    "idleMinutes": 30,
+    "idleUnloadSeconds": 300,
+    "prefill": "auto",
+    "vramReserveMib": 1536,
+    "comfyUrl": ""
+  }
+}

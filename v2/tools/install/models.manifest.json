@@ -1,0 +1,47 @@
+{
+  "说明": "ComfyUI 模型清单（示例）。本项目不带模型、不替用户下载：请按自己的工作流选择需要的项，下载后放到 ComfyUI/models/<dest> 下。url 仅为官方/常见来源示例，可能失效；许可请自行确认。",
+  "models": [
+    {
+      "name": "Wan2.1 / H3 视频主模型（按你的工作流改）",
+      "required": true,
+      "dest": "diffusion_models/",
+      "sizeHint": "10-20 GB",
+      "url": ""
+    },
+    {
+      "name": "video VAE",
+      "required": true,
+      "dest": "vae/",
+      "sizeHint": "0.2-1 GB",
+      "url": ""
+    },
+    {
+      "name": "文本编码器（T5 / CLIP）",
+      "required": true,
+      "dest": "text_encoders/",
+      "sizeHint": "5-10 GB",
+      "url": ""
+    },
+    {
+      "name": "出图主模型（Qwen-Image / SDXL 等，按出图模板）",
+      "required": false,
+      "dest": "diffusion_models/ 或 checkpoints/",
+      "sizeHint": "6-20 GB",
+      "url": ""
+    },
+    {
+      "name": "LoRA（武戏动作 / 精修等，可选）",
+      "required": false,
+      "dest": "loras/",
+      "sizeHint": "0.1-2 GB",
+      "url": ""
+    },
+    {
+      "name": "放大模型（SeedVR2 / FlashVSR，可选）",
+      "required": false,
+      "dest": "upscale_models/",
+      "sizeHint": "0.5-5 GB",
+      "url": ""
+    }
+  ]
+}

@@ -1,0 +1,129 @@
+{
+  "1": {
+    "inputs": {
+      "unet_name": "qwen_image_2.1_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "UNet加载器（Qwen-Image-2.1 · 多图编辑）"
+    }
+  },
+  "2": {
+    "inputs": {
+      "clip_name": "qwen3vl_8b_bf16.safetensors",
+      "type": "qwen_image",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "加载CLIP（Qwen3-VL 8B 文本+图像编码器）"
+    }
+  },
+  "3": {
+    "inputs": {
+      "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "加载VAE（Qwen-Image-2.1）"
+    }
+  },
+  "4": {
+    "inputs": {
+      "clip": [
+        "2",
+        0
+      ],
+      "vae": [
+        "3",
+        0
+      ],
+      "resolution": 1280,
+      "prompt": "",
+      "negative_prompt": "",
+      "rule": "Qwen-image2.1 I2I扩写",
+      "custom_rule": false,
+      "custom_rule_content": "",
+      "user_prompt": "",
+      "vlm_service": "mac/swift-local/Swift-1.5-Uncensored-MLX-4bit",
+      "ollama_auto_unload": true,
+      "seed": 0
+    },
+    "class_type": "MultiImageCaptionEdit",
+    "_meta": {
+      "title": "多图反推 + 出图条件（prompt 留空＝按 rule 反推出图提示词；user_prompt＝给人写的一句短指令）"
+    }
+  },
+  "5": {
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "positive": [
+        "4",
+        0
+      ],
+      "negative": [
+        "4",
+        1
+      ],
+      "latent_image": [
+        "4",
+        2
+      ],
+      "seed": 0,
+      "steps": 40,
+      "cfg": 1,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1
+    },
+    "class_type": "KSampler",
+    "_meta": {
+      "title": "K采样器（latent 取反推节点的输出＝跟随 image_1 尺寸，避免换尺寸导致画面漂移）"
+    }
+  },
+  "6": {
+    "inputs": {
+      "samples": [
+        "5",
+        0
+      ],
+      "vae": [
+        "3",
+        0
+      ]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "VAE解码"
+    }
+  },
+  "7": {
+    "inputs": {
+      "filename_prefix": "Qwen_image_2.1",
+      "images": [
+        "6",
+        0
+      ]
+    },
+    "class_type": "SaveImage",
+    "_meta": {
+      "title": "保存图像"
+    }
+  },
+  "8": {
+    "inputs": {
+      "source": [
+        "4",
+        3
+      ]
+    },
+    "class_type": "PreviewAny",
+    "_meta": {
+      "title": "反推出的提示词（挂出来＝记进 history，程序据此把**实际出图用的词**写进日志，供人核对）"
+    }
+  }
+}

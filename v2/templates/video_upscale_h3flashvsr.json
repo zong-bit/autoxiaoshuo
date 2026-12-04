@@ -1,0 +1,60 @@
+{
+  "1": {
+    "inputs": { "file": "REPLACE_VIDEO.mp4" },
+    "class_type": "LoadVideo",
+    "_meta": { "title": "加载待修复视频" }
+  },
+  "2": {
+    "inputs": { "video": ["1", 0] },
+    "class_type": "GetVideoComponents",
+    "_meta": { "title": "拆出视频帧与音频" }
+  },
+  "3": {
+    "inputs": {
+      "model_directory": "FlashVSR-v1.1",
+      "mode": "tiny_long",
+      "precision": "bf16"
+    },
+    "class_type": "MiniMaxH3FlashVSRModelT8Advanced",
+    "_meta": { "title": "H3 FlashVSR 模型（本地）" }
+  },
+  "4": {
+    "inputs": {
+      "frames": ["2", 0],
+      "quality_profile": "quality_locked",
+      "spatial_strategy": "auto",
+      "memory_policy": "auto",
+      "base_attention_budget": 2,
+      "kv_retention": 3,
+      "local_radius": 11,
+      "tile_size": 256,
+      "tile_overlap": 24
+    },
+    "class_type": "MiniMaxH3FlashVSRExecutionPlanT8Advanced",
+    "_meta": { "title": "H3 FlashVSR 质量/显存计划" }
+  },
+  "5": {
+    "inputs": {
+      "flashvsr_model": ["3", 0],
+      "plan": ["4", 0],
+      "frames": ["2", 0],
+      "scale": 2,
+      "seed": 42,
+      "color_fix": true,
+      "release_policy": "offload_after",
+      "audio": ["2", 1]
+    },
+    "class_type": "MiniMaxH3FlashVSRRestoreT8Advanced",
+    "_meta": { "title": "H3 FlashVSR 超分执行（带回原音频）" }
+  },
+  "6": {
+    "inputs": { "images": ["5", 0], "fps": 30 },
+    "class_type": "CreateVideo",
+    "_meta": { "title": "合成视频（无音轨）" }
+  },
+  "7": {
+    "inputs": { "video": ["6", 0], "filename_prefix": "v2fix/h3flashvsr", "format": "mp4" },
+    "class_type": "SaveVideo",
+    "_meta": { "title": "保存修复片段" }
+  }
+}

@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <!--
+    If you are serving your web app in a path other than the root, change the
+    href value below to reflect the base path you are serving from.
+
+    The path provided below has to start and end with a slash "/" in order for
+    it to work correctly.
+
+    For more details:
+    * https://developer.mozilla.org/en-US/docs/Web/HTML/Element/base
+
+    This is a placeholder for base href that will be replaced by the value of
+    the `--base-href` argument provided to `flutter build`.
+  -->
+  <base href="$FLUTTER_BASE_HREF">
+
+  <meta charset="UTF-8">
+  <meta content="IE=Edge" http-equiv="X-UA-Compatible">
+  <meta name="description" content="A new Flutter project.">
+
+  <!-- iOS meta tags & icons -->
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black">
+  <meta name="apple-mobile-web-app-title" content="xiaoshuo_v2_client">
+  <link rel="apple-touch-icon" href="icons/Icon-192.png">
+
+  <!-- Favicon -->
+  <link rel="icon" type="image/png" href="favicon.png"/>
+
+  <title>xiaoshuo_v2_client</title>
+  <link rel="manifest" href="manifest.json">
+</head>
+<body>
+  <script>
+    // 提示音（只在"需要用户看"的事件上调用；见 lib/alarm.dart）。
+    // 用 Web Audio 合成两声短音，不依赖额外音频文件；首次点击页面后解锁 AudioContext。
+    (function () {
+      var ctx = null;
+      function ensure() {
+        var Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!Ctx) return null;
+        if (!ctx) ctx = new Ctx();
+        if (ctx.state === 'suspended') { try { ctx.resume(); } catch (e) {} }
+        return ctx;
+      }
+      document.addEventListener('pointerdown', function () { ensure(); }, true);
+      window.__h3Alarm = function () {
+        try {
+          var c = ensure();
+          if (!c) return;
+          var t = c.currentTime;
+          [880, 660].forEach(function (freq, i) {
+            var osc = c.createOscillator();
+            var gain = c.createGain();
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(freq, t + i * 0.22);
+            gain.gain.setValueAtTime(0.0001, t + i * 0.22);
+            gain.gain.exponentialRampToValueAtTime(0.85, t + i * 0.22 + 0.02);
+            gain.gain.exponentialRampToValueAtTime(0.0001, t + i * 0.22 + 0.20);
+            osc.connect(gain); gain.connect(c.destination);
+            osc.start(t + i * 0.22); osc.stop(t + i * 0.22 + 0.22);
+          });
+        } catch (e) {}
+      };
+    })();
+  </script>
+  <!-- 强制拿最新界面：注销旧 Service Worker（Safari 会用它继续喂缓存的旧 main.dart.js）。 -->
+  <script>
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.getRegistrations()
+        .then(function (rs) { rs.forEach(function (r) { r.unregister(); }); })
+        .catch(function () {});
+    }
+  </script>
+  <script src="flutter_bootstrap.js" async></script>
+</body>
+</html>

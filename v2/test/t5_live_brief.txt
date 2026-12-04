@@ -1,0 +1,16 @@
+【任务目标】把这份原文做成它要求的全部产物：每段一份 H3 分镜提示词（segments/<n>/prompt.h3.txt）+ 出片需要的参考图；并按逐段流水把正片一段一段真出出来。全体 agent 只为这一份产物工作。
+
+【成本预算（真出片很贵，单段约 15 分钟 GPU）】本次任务**最多只真出 2 段正片**，其余段做到段内细化（prompt.h3.txt）即可，不要再出片。
+
+【参考图一致】同一角色 / 同一场景，全片只出**一张**参考图，后面各段一律复用同一张（逐字同名），不要每段重出图。
+
+【如实】拿不到、出错、缺东西就如实报告并给出原因，不要在 state 里造占位产物来"看起来通过"。
+
+【续跑（仅当现有 state 里下列产物已存在时适用）】若你看到：roles.json / scenes.json / props.json / segments.json（2 段）、第 1 段的 prompt.h3.txt + refs.json + 成片 segments/1/video.mp4 都已存在——说明上一轮已经跑到"第 1 段正片已出、第 2 段提示词已就绪"。**不要重跑提取（roles/scenes/props）与分段**，接着把第 2 段做完：
+1. 第 2 段的 prompt.h3.txt 是在第 1 段成片**之前**细化的，当时拿不到第 1 段真实尾帧；现在第 1 段成片已在，请**重新细化第 2 段**（call_agent enrich，args 带 segment:2），让它承接第 1 段真实尾帧（谁在哪、什么姿态、手里拿着什么）。
+2. segments/2/refs.json 引用的场景「市场口」还没有底图（image.file 为空），先出这张场景图（call_media image，type:scene，name:市场口）；同一角色/场景必须复用已有那张图，不要重出。
+3. 该段 prompt.h3.txt 与它引用的参考图都就绪后，再出第 2 段正片（call_media video，segment:2）。
+其余段不必出片。
+
+【再续跑（仅当第 1、2 段成片都已存在、出片预算已用完时适用）】此时只要做一件事：**重新细化第 2 段**（call_agent enrich，args 带 segment:2）。
+原因：segments/2 的 prompt.h3.txt 与 refs.json 是在第 1 段真实尾帧出现**之前**写的——refs.json 的 continuity.prevTailFile 为空、还写着"第 1 段成片尚未生成"（这句话现在已不成立），且"年轻女人/市场口"的 imageId/file 是当时的旧值。现在 segments/1/tail.png 已在，请让第 2 段提示词承接这张真实尾帧（谁在哪、什么姿态、手里拿着什么），并让 refs.json 按当前 roles/scenes/props 表刷新 imageId/file。**不要再出片**（第 2 段成片已在、预算已用完）。

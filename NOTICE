@@ -1,0 +1,20 @@
+H3 剧情工作台（v2）
+Copyright (C) 2026 autoxiaoshuo
+
+本项目以 GNU Affero General Public License v3.0（AGPL-3.0）发布，全文见 LICENSE。
+
+第三方组件（各自遵循其原始许可）：
+
+- Node.js —— MIT（运行服务端；不随仓库分发）
+- Flutter / Dart —— BSD-3-Clause（客户端；不随仓库分发）
+- ComfyUI —— GPL-3.0（外部依赖；不随仓库分发）
+- Blender —— GPL（外部依赖；不随仓库分发）
+- ffmpeg / ffprobe —— LGPL/GPL（外部依赖；按你的构建方式确认）
+- Strata（本机推理端，可选）—— 遵循其自身许可（外部依赖；不随仓库分发）
+- 各 AI 模型（视频/图像/文本编码器/LoRA/放大模型等）—— 遵循模型作者的许可，需自行下载与遵守
+- Python 包（faster-whisper 等，若使用质检功能）—— 各自许可
+
+仓库内 `v2/templates/` 下的 ComfyUI 工作流 JSON 仅作为结构示例；其中引用的模型名称/节点
+来自公开工作流，模型文件本身不包含在本仓库中。
+
+如果你分发了修改后的本项目（或把它作为网络服务提供），AGPL-3.0 要求你公开对应源代码。

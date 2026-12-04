@@ -1,0 +1,84 @@
+{
+  "1": {
+    "inputs": {
+      "file": "REPLACE_VIDEO.mp4"
+    },
+    "class_type": "LoadVideo",
+    "_meta": { "title": "加载待修复视频" }
+  },
+  "2": {
+    "inputs": {
+      "video": ["1", 0]
+    },
+    "class_type": "GetVideoComponents",
+    "_meta": { "title": "拆出视频帧" }
+  },
+  "3": {
+    "inputs": {
+      "model": "seedvr2_ema_3b_fp8_e4m3fn.safetensors",
+      "device": "cuda:0",
+      "blocks_to_swap": 8,
+      "swap_io_components": false,
+      "offload_device": "cpu",
+      "cache_model": "sdpa",
+      "attention_mode": "sdpa"
+    },
+    "class_type": "SeedVR2LoadDiTModel",
+    "_meta": { "title": "SeedVR2 DiT（3B，显存友好）" }
+  },
+  "4": {
+    "inputs": {
+      "model": "ema_vae_fp16.safetensors",
+      "device": "cuda:0",
+      "encode_tiled": true,
+      "encode_tile_size": 1024,
+      "encode_tile_overlap": 128,
+      "decode_tiled": true,
+      "decode_tile_size": 1024,
+      "decode_tile_overlap": 128,
+      "tile_debug": "false",
+      "offload_device": "cpu",
+      "cache_model": false
+    },
+    "class_type": "SeedVR2LoadVAEModel",
+    "_meta": { "title": "SeedVR2 VAE" }
+  },
+  "5": {
+    "inputs": {
+      "seed": 42,
+      "resolution": 1080,
+      "max_resolution": 0,
+      "batch_size": 5,
+      "uniform_batch_size": true,
+      "color_correction": "lab",
+      "temporal_overlap": 2,
+      "prepend_frames": 0,
+      "input_noise_scale": 0,
+      "latent_noise_scale": 0,
+      "offload_device": "cpu",
+      "enable_debug": false,
+      "image": ["2", 0],
+      "dit": ["3", 0],
+      "vae": ["4", 0]
+    },
+    "class_type": "SeedVR2VideoUpscaler",
+    "_meta": { "title": "SeedVR2 视频修复/放大" }
+  },
+  "6": {
+    "inputs": {
+      "images": ["5", 0],
+      "fps": 24
+    },
+    "class_type": "CreateVideo",
+    "_meta": { "title": "合成视频（无音轨）" }
+  },
+  "7": {
+    "inputs": {
+      "video": ["6", 0],
+      "filename_prefix": "v2fix/upscaled",
+      "format": "mp4"
+    },
+    "class_type": "SaveVideo",
+    "_meta": { "title": "保存修复片段" }
+  }
+}

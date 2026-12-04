@@ -1,0 +1,35 @@
+name: xiaoshuo_v2_client
+description: "H3 剧情工作台 v2 客户端（看进度 / 每个 agent 的会话 / 图与片；并在客户端新建并开始任务）"
+publish_to: 'none'
+version: 0.9.32+1
+
+environment:
+  sdk: ^3.13.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  # 读 exe 真实版本资源（Windows 读 ProductVersion，来源是本文件上面的 version）。
+  # 客户端版本显示的**真实来源**——不再把代码里的常量当真（常量只兜底）。
+  package_info_plus: ^9.0.1
+  # 与 v2 服务端（默认 8790）通信
+  http: ^1.6.0
+  # 新建任务时选择本地参考图（多选）
+  file_picker: ^8.3.7
+  # 成片播放（原生 Windows / libmpv；与旧客户端同一套内核，pub 缓存已有）
+  media_kit: ^1.2.6
+  media_kit_video: ^1.3.1
+  media_kit_libs_windows_video: ^1.0.11
+  media_kit_libs_macos_video: ^1.1.4
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  # 闹钟式提醒音（分步确认：有待确认工序时循环播放，直到处理）——见 lib/alarm.dart。
+  assets:
+    - assets/alarm.wav

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<key>com.apple.security.cs.allow-jit</key>
+	<true/>
+	<key>com.apple.security.network.server</key>
+	<true/>
+	<!-- 连 v2 服务端（http://<局域网IP>:8790）与拉图片/视频流：沙箱下必须显式给网络客户端权限 -->
+	<key>com.apple.security.network.client</key>
+	<true/>
+	<!-- 新建任务时用系统文件选择器选参考图（file_picker）：只读即可 -->
+	<key>com.apple.security.files.user-selected.read-only</key>
+	<true/>
+</dict>
+</plist>
