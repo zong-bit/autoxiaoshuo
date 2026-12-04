@@ -9,7 +9,8 @@ __pycache__/
 tmp/
 
 # 本地工具与构建产物
-Blender/
+#   只忽略仓库根目录下载的 Blender 运行时；`v2/tools/blender/` 下是我们自己的 .py 源码（见下）。
+/Blender/
 src-tauri/target/
 .trae/
 flutter_sdk/
@@ -66,8 +67,11 @@ v2/client/build/
 v2/client/.dart_tool/
 v2/client/installer_output/
 
-# 一键安装脚本下载的运行时（体积大，不入库）
-v2/tools/blender/
+# 一键安装脚本下载的运行时（体积大，不入库）；
+#   但 `v2/tools/blender/*.py` 是**我们自己的源码**（白模/预演/动作重定向），必须入库——
+#   整目录 ignore 会把它们一起漏掉，开源版拿到仓库就渲不了白模（2026-12-05 发现）。
+v2/tools/blender/*
+!v2/tools/blender/*.py
 v2/tools/ComfyUI/
 
 # 巡检/调试临时产物（巡检任务会生成 _patrol_*.json；根目录零散手写脚本）
