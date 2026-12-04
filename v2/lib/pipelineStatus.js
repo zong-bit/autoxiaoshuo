@@ -29,6 +29,8 @@ const GROUPS = [
       { id: "props", label: "道具", match: ["props"], llmIds: ["props:content", "props:struct"] },
       { id: "sound", label: "声线", match: ["sound"], llmIds: ["sound", "sound:patch"] },
       { id: "style", label: "风格", match: ["style"], llmIds: ["style"] },
+      // 记录员（ops.recorder）：只在任务里做"复核/记录"，以前没有行 → 5 路在跑面板只显示 2 个。
+      { id: "ops:recorder", label: "记录", match: ["ops:recorder"], llmIds: ["ops:recorder"] },
     ],
   },
   {
@@ -39,6 +41,10 @@ const GROUPS = [
       { id: "acting", label: "表演", match: ["enrich:acting"], llmIds: ["enrich:acting"] },
       // 镜头设计（用户 2026-11-16 定：白模之前先定"这一段每镜拍什么"，只写内容、无坐标）。
       { id: "previs:shotlist", label: "镜头设计", match: ["previs:shotlist"], llmIds: ["previs:shotlist"] },
+      // 段内镜头三环节（shots.js：多方案 → 互评 → 导演定稿），以前整组没有行。
+      { id: "shots", label: "段内镜头", match: ["shots:cand", "shots:review", "shots:director"], llmIds: ["shots:cand", "shots:review", "shots:director"] },
+      // 转场设计（transitions.js），以前没有行。
+      { id: "transitions", label: "转场", match: ["transitions"], llmIds: ["transitions"] },
       { id: "enrich", label: "细化", match: ["enrich"], llmIds: ["enrich", "enrich:refs"] },
       { id: "qc:segment", label: "质检", match: ["qc:"], llmIds: ["qc:segment", "qc:extract", "qc:image", "qc:video", "qc:transitions"] },
     ],
@@ -46,7 +52,8 @@ const GROUPS = [
   {
     id: "previs", label: "3D 预演", note: "白模 → 镜头 → 预演",
     agents: [
-      { id: "previs:model", label: "白模", match: ["previs:inventory", "previs:space", "previs:placement", "previs:review", "previs:qc"], llmIds: ["previs:inventory", "previs:space.layout", "previs:space", "previs:placement", "previs:review", "previs:qc"] },
+      // 位置关系图视觉质检（position:qc，positionMap.js）也归到白模这一行；以前没登记 → 它在跑时面板看不到。
+      { id: "previs:model", label: "白模", match: ["previs:inventory", "previs:space", "previs:placement", "previs:review", "previs:qc", "position:qc"], llmIds: ["previs:inventory", "previs:space.layout", "previs:space", "previs:placement", "previs:review", "previs:qc", "position:qc"] },
       { id: "previs:shots", label: "镜头", match: ["previs:shots", "previs:blocking"], llmIds: ["previs:shots", "previs:blocking", "previs:shots.review"] },
       { id: "previs:video", label: "预演视频", match: ["previs:video"], llmIds: ["previs:video.scene", "previs:video.performance", "previs:video.voice", "previs:video.assemble"] },
     ],
@@ -315,8 +322,12 @@ export async function buildPipelineStatus({ jobId = "", settings, job, events, r
 
   // 实时通道：只取此刻 running 的 agent id，按**同一套分组规则**归到某一行（避免 enrich:acting 同时点亮两行）。
   //   liveAgentIds 会合并"子进程写的镜像"（白模建模的 LLM 输出在子进程里），所以这里必须 await。
+  // liveCalls＝此刻真实在跑的 LLM 调用**条数**（同一 agent 多场景并发算多条）；
+  //   liveOwners 只用于给行标 live。两者分开：前者回答"几路在解码"，后者回答"哪一行在跑"。
+  const liveIds = await liveAgentIds(jobId);
+  const liveCalls = liveIds.length;
   const liveOwners = new Set();
-  for (const id of await liveAgentIds(jobId)) {
+  for (const id of liveIds) {
     const owner = ownerOf(id);
     if (owner) liveOwners.add(owner);
   }
@@ -414,6 +425,8 @@ export async function buildPipelineStatus({ jobId = "", settings, job, events, r
     round,
     running: running === true,
     busy: apiBusy,
+    // 此刻在跑的 LLM 调用条数（同一 agent 多场景并发算多条）：面板用它显示"5 路解码中"。
+    liveCalls,
     thinking: { disableThinking: llm.disableThinking === true, deny: Array.isArray(llm.noThinkingAgents) ? llm.noThinkingAgents : [] },
     conductor,
     groups,

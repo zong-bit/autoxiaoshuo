@@ -118,7 +118,7 @@ class _PipelinePanelState extends State<PipelinePanel> with TickerProviderStateM
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            _header(scheme, status, compact),
+            _header(scheme, status, compact, live),
             // 展开/收起用 AnimatedSize 平滑过渡。控制器都在 initState 里创建，
             // 5 秒轮询只会更新内容；AnimatedSize 的 State 原地复用，不会每次轮询重启动画。
             AnimatedSize(
@@ -195,7 +195,7 @@ class _PipelinePanelState extends State<PipelinePanel> with TickerProviderStateM
     );
   }
 
-  Widget _header(ColorScheme scheme, PipelineStatus? status, bool compact) {
+  Widget _header(ColorScheme scheme, PipelineStatus? status, bool compact, LiveSnapshot? live) {
     // 头部状态用**任务是否真的在干活**（status.busy：总控在跑 / 后台任务在跑 / 准备链在跑）；
     //   只看总控会在"停下来等出片/备料"时误报"已停下"（用户 2026-11-10 报的对不上）。
     final mode = _runMode(status);
@@ -209,7 +209,11 @@ class _PipelinePanelState extends State<PipelinePanel> with TickerProviderStateM
         if (a.isAlive && a.segment != null && a.segment! > liveSeg) liveSeg = a.segment!;
       }
     }
+    // 此刻真实在跑的 LLM 调用条数：优先用实时快照（最准），没有就用流水线接口的标量。
+    //   同一 agent 多场景并发算多条（用户 2026-12-05 实障：5 路在解码、面板只显示 2 个）。
+    final liveCalls = live?.agents.where((a) => a.running).length ?? status?.liveCalls ?? 0;
     final summary = [
+      if (liveCalls > 0) '$liveCalls 路调用中',
       if (liveSeg > 0) _segLabel(liveSeg, compact),
       if (round > 0) '第 $round 轮',
       if (total > 0) '段 $promptCount/$total',
@@ -491,7 +495,9 @@ class _PipelinePanelState extends State<PipelinePanel> with TickerProviderStateM
           ),
           if (anyRunning) ...[
             const SizedBox(width: 6),
-            Text('进行中', style: const TextStyle(fontSize: 8.5, fontWeight: FontWeight.w600, color: _kRunning)),
+            // 同一阶段里可能多路并发（同 agent 多场景也算多路）：把条数写出来，别只写"进行中"。
+            Text(rows.length > 1 ? '进行中 ${rows.length} 路' : '进行中',
+                style: const TextStyle(fontSize: 8.5, fontWeight: FontWeight.w600, color: _kRunning)),
           ],
           if (hasRework) ...[
             const SizedBox(width: 6),

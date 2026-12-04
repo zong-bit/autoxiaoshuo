@@ -1995,6 +1995,61 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 500, { ok: false, error: String(error?.message || error) });
         }
       }
+      // POST /api/assistant/ask/stream → SSE：边生成边推「思考增量 / 正文增量 / 工具调用 / 完成统计」。
+      //   事件统一为 `data: {"type":"...", ...}`；done 里带与普通 ask 完全一致的结果（客户端可整体替换）。
+      if (parts[2] === "ask" && parts[3] === "stream" && parts.length === 4 && method === "POST") {
+        let body = {};
+        try {
+          body = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+        } catch {
+          return sendJson(res, 400, { ok: false, error: "请求体不是合法 JSON" });
+        }
+        const jobId = String(body?.jobId || "").trim();
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          Connection: "keep-alive",
+          "X-Accel-Buffering": "no",
+        });
+        let closed = false;
+        const writeEvent = (obj) => {
+          if (closed) return;
+          try { res.write(`data: ${JSON.stringify(obj)}\n\n`); } catch { closed = true; }
+        };
+        const heartbeat = setInterval(() => {
+          if (closed) return;
+          try { res.write(": ping\n\n"); } catch { closed = true; }
+        }, 15_000);
+        heartbeat.unref?.();
+        // 监听 **res** 的 close（连接断开），不要监听 req：POST 的请求体读完后 req 会正常 close，
+        //   那会在还没开始推流时就把 closed 置真（实测会一条事件都发不出去）。
+        const abort = new AbortController();
+        res.on("close", () => { closed = true; clearInterval(heartbeat); abort.abort(); });
+        try {
+          const out = await askAssistant({
+            text: String(body?.text || ""),
+            jobId,
+            settings: await loadSettings(),
+            onDirective: jobId
+              ? async (directiveText) => (await deliverDirective(jobId, directiveText, "assistant")).body
+              : null,
+            onStream: (delta) => {
+              const content = String(delta?.content || "");
+              const reasoning = String(delta?.reasoning || "");
+              if (content || reasoning) writeEvent({ type: "delta", content, reasoning });
+            },
+            onTool: (evt) => writeEvent({ type: "tool", ...evt }),
+            signal: abort.signal,
+          });
+          writeEvent({ type: "done", ...out });
+        } catch (error) {
+          writeEvent({ type: "error", error: String(error?.message || error) });
+        } finally {
+          clearInterval(heartbeat);
+          if (!closed) { try { res.end(); } catch { /* 连接已断 */ } }
+        }
+        return;
+      }
       return sendJson(res, 405, { ok: false, error: `assistant 接口不支持 ${method} ${url.pathname}` });
     }
     // —— 本机动作服务（Kimodo / MMCP）生命周期 —— 用户 2026-11-12：

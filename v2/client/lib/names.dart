@@ -66,6 +66,10 @@ const Map<String, String> _agentNames = {
   'previs:video.performance': '预演·表演',
   'previs:video.voice': '预演·声线台词',
   'previs:video.assemble': '预演·出片提示词',
+  // 位置关系图视觉校验（positionMap.js）
+  'position:qc': '位置图质检',
+  // 记录员（recorder.js：复核/记录，不推进流水线）
+  'ops:recorder': '记录员',
 };
 
 /// 会话文件名把 id 里的 `:` 安全化成 `_`（服务端 lib/paths.js:sessionFile → safeName），

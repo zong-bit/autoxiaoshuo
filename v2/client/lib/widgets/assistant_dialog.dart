@@ -83,35 +83,101 @@ class _AssistantDialogState extends State<AssistantDialog> {
     });
   }
 
+  DateTime _lastJump = DateTime.fromMillisecondsSinceEpoch(0);
+
+  // 流式增量可能很密：滚动节流到 120ms，避免每个 token 都排队一帧。
+  void _streamJump() {
+    final now = DateTime.now();
+    if (now.difference(_lastJump).inMilliseconds < 120) return;
+    _lastJump = now;
+    _jumpToBottom();
+  }
+
   Future<void> _send() async {
     final text = _input.text.trim();
     if (text.isEmpty || _sending) return;
+    final live = _Msg(text: '', mine: false);
     setState(() {
       _sending = true;
       _error = '';
       _messages.add(_Msg(text: text, mine: true));
+      _messages.add(live);
       _input.clear();
     });
     _jumpToBottom();
+    var events = 0;
     try {
-      final body = await widget.api.askAssistant(text, jobId: widget.jobId ?? '');
+      await for (final ev in widget.api.askAssistantStream(text, jobId: widget.jobId ?? '')) {
+        if (!mounted) break;
+        events += 1;
+        final type = (ev['type'] ?? '').toString();
+        if (type == 'delta') {
+          live.text += (ev['content'] ?? '').toString();
+          live.reasoning += (ev['reasoning'] ?? '').toString();
+          setState(() {});
+          _streamJump();
+        } else if (type == 'tool') {
+          final tool = (ev['tool'] ?? '').toString();
+          final args = _asMap(ev['args']);
+          if ((ev['phase'] ?? '') == 'start') {
+            live.toolCalls.add({'tool': tool, 'args': args, 'ok': true, 'error': ''});
+          } else {
+            final idx = live.toolCalls.lastIndexWhere((c) => (c['tool'] ?? '').toString() == tool);
+            if (idx >= 0) {
+              live.toolCalls[idx] = <String, dynamic>{
+                ...live.toolCalls[idx],
+                'ok': ev['ok'] == true,
+                'error': (ev['error'] ?? '').toString(),
+              };
+            }
+          }
+          setState(() {});
+          _streamJump();
+        } else if (type == 'done') {
+          final answer = (ev['answer'] ?? '').toString();
+          if (answer.isNotEmpty) live.text = answer;
+          final fullReasoning = (ev['reasoning'] ?? '').toString();
+          if (fullReasoning.length > live.reasoning.length) live.reasoning = fullReasoning;
+          if (ev['toolCalls'] is List) {
+            live.toolCalls
+              ..clear()
+              ..addAll(_asMaps(ev['toolCalls']));
+          }
+          live.stats = _asMap(ev['stats']);
+          if (ev['ok'] == false) _error = (ev['error'] ?? '助理调用失败').toString();
+          if (live.text.trim().isEmpty) live.text = '（助理没有返回内容）';
+          setState(() => _sending = false);
+          _jumpToBottom();
+        } else if (type == 'error') {
+          _error = '提问失败：${ev['error'] ?? '未知错误'}';
+        }
+      }
       if (!mounted) return;
-      setState(() {
-        _messages.add(_Msg(
-          text: (body['answer'] ?? '').toString().isEmpty ? '（助理没有返回内容）' : (body['answer'] ?? '').toString(),
-          mine: false,
-          reasoning: (body['reasoning'] ?? '').toString(),
-          toolCalls: _asMaps(body['toolCalls']),
-          stats: _asMap(body['stats']),
-        ));
-        _sending = false;
-      });
-      _jumpToBottom();
+      // 老服务端没有 SSE 路由（或一条事件都没收到）→ 回退普通提问。
+      if (events == 0) {
+        final body = await widget.api.askAssistant(text, jobId: widget.jobId ?? '');
+        if (!mounted) return;
+        live.text = (body['answer'] ?? '').toString().isEmpty ? '（助理没有返回内容）' : (body['answer'] ?? '').toString();
+        live.reasoning = (body['reasoning'] ?? '').toString();
+        live.toolCalls
+          ..clear()
+          ..addAll(_asMaps(body['toolCalls']));
+        live.stats = _asMap(body['stats']);
+        setState(() => _sending = false);
+        _jumpToBottom();
+      } else if (live.text.trim().isEmpty && _error.isEmpty) {
+        live.text = '（助理没有返回内容）';
+        setState(() {});
+      }
+      // 连接提前结束（没收到 done）也要把"发送中"收掉，别让进度条一直转。
+      if (_sending) setState(() => _sending = false);
     } catch (e) {
       if (!mounted) return;
+      // 已经收到增量就不重发（send_directive 有副作用，重发可能重复下指令）。
       setState(() {
         _error = '提问失败：$e';
         _sending = false;
+        if (live.text.trim().isEmpty) live.text = '（没有收到回复：$_error）';
       });
     }
   }
@@ -374,10 +440,11 @@ class _Msg {
     this.toolCalls = const [],
     this.stats = const {},
   });
-  final String text;
+  // 流式回复会就地追加正文/思考/工具调用，所以这几个是可变的（其余展示字段不变）。
+  String text;
   final bool mine;
   final String at;
-  final String reasoning;
-  final List<Map<String, dynamic>> toolCalls;
-  final Map<String, dynamic> stats;
+  String reasoning;
+  List<Map<String, dynamic>> toolCalls;
+  Map<String, dynamic> stats;
 }

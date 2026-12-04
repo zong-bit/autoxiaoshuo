@@ -83,7 +83,8 @@ function assistantToolsDoc(jobId) {
 }
 
 // 工具执行器：读类复用 agentTools（根收窄到当前任务），send_directive 由服务端注入（含续跑/唤醒）。
-function assistantToolRunner({ jobId, onDirective }) {
+//   onTool：给流式通道用——开始/结束各发一条，客户端据此实时显示工具调用。
+function assistantToolRunner({ jobId, onDirective, onTool }) {
   const id = String(jobId || "").trim();
   const scoped = id
     ? {
@@ -94,9 +95,7 @@ function assistantToolRunner({ jobId, onDirective }) {
       agentScope: "assistant",
     }
     : null;
-  return async (call) => {
-    const tool = String(call?.tool || "").trim();
-    const args = call?.args && typeof call.args === "object" ? call.args : {};
+  const execute = async (tool, args) => {
     if (tool === "send_directive") {
       const text = String(args.text ?? args.directive ?? "").trim();
       if (!text) return { ok: false, tool, error: "指令内容不能为空" };
@@ -122,6 +121,26 @@ function assistantToolRunner({ jobId, onDirective }) {
       ok: false, tool,
       error: `未知/不可用工具：${tool || "(空)"}（助理可用：read_file / list_dir / read_state / list_state / read_skill / send_directive）`,
     };
+  };
+  return async (call) => {
+    const tool = String(call?.tool || "").trim();
+    const args = call?.args && typeof call.args === "object" ? call.args : {};
+    try { onTool?.({ phase: "start", tool, args }); } catch { /* 推送是旁路，不能带崩主流程 */ }
+    let result;
+    try {
+      result = await execute(tool, args);
+    } catch (error) {
+      result = { ok: false, tool, error: String(error?.message || error) };
+    }
+    try {
+      onTool?.({
+        phase: "done", tool, args,
+        ok: result?.ok !== false,
+        error: result?.ok === false ? String(result?.error || "") : "",
+        note: String(result?.note || ""),
+      });
+    } catch { /* 同上 */ }
+    return result;
   };
 }
 
@@ -156,7 +175,7 @@ function buildStats(out, startedAt, turns) {
   };
 }
 
-export async function askAssistant({ text = "", jobId = "", settings = null, onDirective = null } = {}) {
+export async function askAssistant({ text = "", jobId = "", settings = null, onDirective = null, onStream = null, onTool = null, signal = null } = {}) {
   const startedAt = Date.now();
   const question = String(text || "").trim();
   if (!question) return { ok: false, error: "问题不能为空" };
@@ -169,12 +188,16 @@ export async function askAssistant({ text = "", jobId = "", settings = null, onD
     newFacts: [...facts, `【用户问题】\n${question}`],
     system,
     settings: s,
+    // 客户端断开（关掉对话窗）→ 立刻停这一轮，不在后台空烧 token。
+    signal,
     // 换会话键：旧版会话的 system 只有"无工具"，模型读不到新工具协议；新键让 system 重新写入。
     sessionKey: "assistant-v2",
     // 流式优先：不少推理模型只在流式响应里给 reasoning（思考过程）；对端不支持 SSE 会自动回退非流式。
     stream: true,
+    // 增量为正文/思考；服务端的 SSE 路由把它们实时推给客户端。
+    onStream: typeof onStream === "function" ? (delta) => onStream(delta) : null,
     // 只读工具 + send_directive（由服务端注入续跑/唤醒）；没有 write_file / run_command。
-    toolRunner: assistantToolRunner({ jobId, onDirective }),
+    toolRunner: assistantToolRunner({ jobId, onDirective, onTool }),
     toolRoundsMax: ASSISTANT_TOOL_ROUNDS,
     round: 1,
   });

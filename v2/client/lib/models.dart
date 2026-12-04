@@ -844,6 +844,7 @@ class PipelineStatus {
     required this.promptCount,
     required this.draftCount,
     required this.finalCount,
+    this.liveCalls = 0,
     this.blocked = const [],
     this.stages = const [],
     this.modeling = const ModelingQueue(),
@@ -861,6 +862,8 @@ class PipelineStatus {
   final int promptCount;
   final int draftCount;
   final int finalCount;
+  // 此刻在跑的 LLM 调用条数（同一 agent 多场景并发算多条）。老后端没有该字段 → 0（不显示）。
+  final int liveCalls;
   // 卡住的环节（连续失败 ≥3 次；空＝没有卡住）与每段每环节最近状态。
   // 老后端没有这两个字段 → 空数组，界面照常显示，不崩（向后兼容）。
   final List<PipelineBlocked> blocked;
@@ -892,6 +895,7 @@ class PipelineStatus {
       promptCount: (counts['prompt'] as num?)?.toInt() ?? 0,
       draftCount: (counts['draft'] as num?)?.toInt() ?? 0,
       finalCount: (counts['final'] as num?)?.toInt() ?? 0,
+      liveCalls: (j['liveCalls'] as num?)?.toInt() ?? 0,
       // 缺字段（老后端）→ 空列表：多出来的两块 UI 自然不显示。
       blocked: ((j['blocked'] as List?) ?? const [])
           .whereType<Map>()
