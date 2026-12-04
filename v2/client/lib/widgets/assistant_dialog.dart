@@ -97,7 +97,7 @@ class _AssistantDialogState extends State<AssistantDialog> {
   Future<void> _send() async {
     final text = _input.text.trim();
     if (text.isEmpty || _sending) return;
-    final live = _Msg(text: '', mine: false);
+    final live = _Msg(text: '', mine: false, thinkingActive: true);
     setState(() {
       _sending = true;
       _error = '';
@@ -129,6 +129,8 @@ class _AssistantDialogState extends State<AssistantDialog> {
         final p = await widget.api.assistantProgress(runId);
         live.text = (p['content'] ?? '').toString();
         live.reasoning = (p['reasoning'] ?? '').toString();
+        // 正文一开始出现＝思考阶段结束（思考块自动收起）。
+        live.thinkingActive = live.text.trim().isEmpty;
         final tools = p['toolCalls'];
         if (tools is List) live.toolCalls = _asMaps(tools);
         setState(() {});
@@ -144,6 +146,7 @@ class _AssistantDialogState extends State<AssistantDialog> {
           if (result['ok'] == false) _error = (result['error'] ?? '助理调用失败').toString();
           if ((p['error'] ?? '').toString().isNotEmpty) _error = '提问失败：${p['error']}';
           if (live.text.trim().isEmpty) live.text = _error.isNotEmpty ? '（没有拿到回复：$_error）' : '（助理没有返回内容）';
+          live.thinkingActive = false; // 结束：思考块自动收起
           break;
         }
       }
@@ -155,6 +158,7 @@ class _AssistantDialogState extends State<AssistantDialog> {
       setState(() {
         _error = '提问失败：$e';
         _sending = false;
+        live.thinkingActive = false;
         if (live.text.trim().isEmpty) live.text = '（没有收到回复：$_error）';
       });
     }
@@ -166,6 +170,7 @@ class _AssistantDialogState extends State<AssistantDialog> {
     if (!mounted) return;
     live.text = (body['answer'] ?? '').toString().isEmpty ? '（助理没有返回内容）' : (body['answer'] ?? '').toString();
     live.reasoning = (body['reasoning'] ?? '').toString();
+    live.thinkingActive = false;
     final tools = body['toolCalls'];
     if (tools is List) live.toolCalls = _asMaps(tools);
     live.stats = _asMap(body['stats']);
@@ -302,8 +307,14 @@ class _AssistantDialogState extends State<AssistantDialog> {
           borderRadius: BorderRadius.circular(10),
         ),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          SelectableText(m.text, style: const TextStyle(fontSize: 13, height: 1.5)),
-          if (m.reasoning.trim().isNotEmpty) _reasoningBlock(context, scheme, m.reasoning),
+          // 顺序（用户 2026-12-05 定）：思考在上、正文在下。
+          //   思考中默认展开；正文一开始出现（思考结束）就自动收起。
+          if (m.reasoning.trim().isNotEmpty || m.thinkingActive) _reasoningBlock(context, scheme, m),
+          if (m.text.trim().isNotEmpty)
+            Padding(
+              padding: EdgeInsets.only(top: (m.reasoning.trim().isNotEmpty || m.thinkingActive) ? 8 : 0),
+              child: SelectableText(m.text, style: const TextStyle(fontSize: 13, height: 1.5)),
+            ),
           if (m.toolCalls.isNotEmpty) _toolCallsBlock(scheme, m.toolCalls),
           if (m.stats.isNotEmpty) _statsBlock(scheme, m.stats),
         ]),
@@ -311,26 +322,39 @@ class _AssistantDialogState extends State<AssistantDialog> {
     );
   }
 
-  // 思考过程：默认收起，点开看全文（只读）。
-  Widget _reasoningBlock(BuildContext context, ColorScheme scheme, String reasoning) {
+  // 思考过程：**思考中默认展开**，正文出现（思考结束）后自动收起，之后想回看可再点开。
+  //   key 带上 active：状态从"思考中"变"已完成"时会重建一次 ExpansionTile，初始态＝收起。
+  Widget _reasoningBlock(BuildContext context, ColorScheme scheme, _Msg m) {
+    final reasoning = m.reasoning;
+    final active = m.thinkingActive;
     return Theme(
       data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
       child: ExpansionTile(
+        key: ValueKey('reason-${identityHashCode(m)}-$active'),
+        initiallyExpanded: active,
         tilePadding: const EdgeInsets.symmetric(horizontal: 0),
         childrenPadding: const EdgeInsets.only(bottom: 8),
         dense: true,
-        leading: Icon(Icons.psychology_outlined, size: 16, color: scheme.outline),
-        title: Text('思考过程（${reasoning.length} 字）', style: TextStyle(fontSize: 12, color: scheme.outline)),
+        leading: active
+            ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 1.6))
+            : Icon(Icons.psychology_outlined, size: 16, color: scheme.outline),
+        title: Text(
+          active
+              ? (reasoning.isEmpty ? '正在思考…' : '思考中（${reasoning.length} 字）')
+              : '思考过程（${reasoning.length} 字）',
+          style: TextStyle(fontSize: 12, color: active ? scheme.primary : scheme.outline),
+        ),
         children: [
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-              color: scheme.surface,
-              borderRadius: BorderRadius.circular(8),
+          if (reasoning.isNotEmpty)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: scheme.surface,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: SelectableText(reasoning, style: TextStyle(fontSize: 12, height: 1.5, color: scheme.onSurfaceVariant)),
             ),
-            child: SelectableText(reasoning, style: TextStyle(fontSize: 12, height: 1.5, color: scheme.onSurfaceVariant)),
-          ),
         ],
       ),
     );
@@ -468,6 +492,7 @@ class _Msg {
     required this.mine,
     this.at = '',
     this.reasoning = '',
+    this.thinkingActive = false,
     List<Map<String, dynamic>> toolCalls = const [],
     Map<String, dynamic> stats = const {},
   })  : toolCalls = List<Map<String, dynamic>>.of(toolCalls),
@@ -477,6 +502,8 @@ class _Msg {
   final bool mine;
   final String at;
   String reasoning;
+  // 正在思考（还没有正文）：思考块默认展开；正文一出现就置 false → 自动收起。
+  bool thinkingActive;
   List<Map<String, dynamic>> toolCalls;
   Map<String, dynamic> stats;
 }
