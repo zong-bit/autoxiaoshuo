@@ -20,6 +20,9 @@
 //   DELETE /api/presets/<id>             删除任务集（**直接删除、不归档、不可恢复**；不影响素材库与已有任务）
 //   POST   /api/jobs/<id>/rerun          用该任务的原文＋图**再跑一次**（新建任务；不复制旧任务产物）
 //   POST   /api/jobs/<id>/unblock        人工解封：清掉某段某环节（或全部）封期内的失败连击（只追加 done，不删历史）
+//   POST   /api/jobs/<id>/segments/<seg>/reroll  整段重抽（草稿/正片；只动这一段）
+//   POST   /api/jobs/<id>/segments/<seg>/refs    本段补充参考图（multipart；追加进该段 refs.json）
+//   POST   /api/assistant/ask            助理提问（只读任务目录 + send_directive 给总控下指令）
 // 其余一律只读（非 GET/HEAD 一律 405）。端口默认 8790（避开旧工作台 8787）。
 //
 // 路由：
@@ -55,7 +58,8 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { DATA_DIR, jobDir, logFile, stateFile, safeName, parseSegIndex, isSegIndex } from "./paths.js";
-import { readState } from "./state.js";
+import { readState, writeState } from "./state.js";
+import { canonicalRefsPayload } from "./tables.js";
 import { readSession, sessionChars } from "./agentSession.js";
 import { prepareJob, resumeJob, rerunJob } from "./job.js";
 import { listSteps, runStep } from "./stepRunner.js";
@@ -77,7 +81,7 @@ import { notify, lastNotifiedJob } from "./notify.js";
 import { startQqGateway } from "./qqGateway.js";
 import { appendMessage, readConversation } from "./conversation.js";
 import { summarizeJob, listJobs } from "./jobList.js";
-// 只读助理（用户 2026-12-03）：独立会话、无工具、只喂任务事实（见 lib/assistant.js）。
+// 助理（用户 2026-12-03；2026-12-04 升级）：独立会话；只读任务目录 + 仅 send_directive 可给总控下指令（见 lib/assistant.js）。
 import { askAssistant, readAssistantHistory } from "./assistant.js";
 // 每段"为什么还没出片"（只读：过期/等卡/封期/等 Blender），给面板如实显示（用户 2026-11-26）。
 import { explainSegment } from "./segmentWhy.js";
@@ -1278,8 +1282,15 @@ async function handleDirectives(req, res, jobId) {
   } catch (error) {
     return sendJson(res, 400, { ok: false, jobId, error: `请求体不是合法 JSON：${String(error?.message || error)}` });
   }
-  const result = await addDirective(jobId, payload?.text, { by: String(payload?.by || "user") });
-  if (!result.ok) return sendJson(res, 400, { ok: false, jobId, error: result.error });
+  const out = await deliverDirective(jobId, payload?.text, String(payload?.by || "user"));
+  return sendJson(res, out.status, out.body);
+}
+
+// 人工指令的**唯一受理实现**（用户 / QQ / 助理共用）：落盘 + 对话 + 解自暂停 + 当场续跑/唤醒。
+//   助理的 send_directive 工具也走这里（by="assistant"），保证行为与用户手动发指令完全一致。
+async function deliverDirective(jobId, text, by = "user") {
+  const result = await addDirective(jobId, text, { by });
+  if (!result.ok) return { status: 400, body: { ok: false, jobId, error: result.error } };
   // 对话落盘（人↔总控，唯一一份见 conversation.js）：用户这句作为一条"用户"发言。
   await appendMessage(jobId, { by: "user", text: result.item.text }).catch(() => {});
   // **当场受理**（用户 2026-10-10）：任务没在跑就立刻续跑——用户说的话立即进总控本轮输入，
@@ -1300,12 +1311,15 @@ async function handleDirectives(req, res, jobId) {
     resumed: !running,
     note: running ? "指令已落盘，将在本轮/下一轮总控输入里带上" : "任务原本没在跑：已**当场续跑**，这句立即进总控本轮输入",
   }).catch(() => {});
-  return sendJson(res, 200, {
-    ok: true, jobId, directive: result.item, running, resumed: !running,
-    note: running
-      ? "已送达：总控本轮/下一轮会据它调整（可在对话里看导演回复）"
-      : "已**当场受理**：任务原本没在跑，已自动续跑并把这句带进本轮输入",
-  });
+  return {
+    status: 200,
+    body: {
+      ok: true, jobId, directive: result.item, running, resumed: !running,
+      note: running
+        ? "已送达：总控本轮/下一轮会据它调整（可在对话里看导演回复）"
+        : "已**当场受理**：任务原本没在跑，已自动续跑并把这句带进本轮输入",
+    },
+  };
 }
 
 // —— QQ 入站消息 → 总控（2026-11-09 用户报障：「总控消息能发到 QQ，但我回复的没送给总控」）——
@@ -1696,6 +1710,120 @@ async function handleShotPrompt(req, res, jobId, segRaw, shotRaw) {
   });
 }
 
+// —— 整段重抽（用户 2026-12-04 定）：某一段重出草稿/正片（其他段不动）——
+//   与逐镜重抽同一套出片实现：有镜头表走 renderSegmentByShots（整段），没有就回退 runVideo（整段）。
+//   后台跑、HTTP 立即 202；完成后刷新产物集可见。
+async function handleSegmentReroll(req, res, jobId, segRaw) {
+  const segment = parseSegIndex(segRaw);
+  if (!isSegIndex(segment)) return sendJson(res, 400, { ok: false, error: "segment 必须是段号（如 12 / 12-1）" });
+  if (!(await dirExists(jobDir(jobId)))) return sendJson(res, 404, { ok: false, jobId, error: `没有这个任务：${jobId}` });
+  let body = {};
+  try { body = JSON.parse((await readBody(req)).toString("utf8") || "{}"); } catch { body = {}; }
+  const tier = String(body?.tier || "final").toLowerCase() === "draft" ? "draft" : "final";
+  const settings = await loadSettings();
+  void (async () => {
+    try {
+      const { renderSegmentByShots } = await import("./shotRender.js");
+      const out = await renderSegmentByShots({ jobId, segment, settings, tier });
+      if (out?.ok === true && out?.skipped !== true) {
+        await logEvent(jobId, {
+          type: "call_media", kind: "video", segment, tier, phase: "segment-reroll-done",
+          note: "整段重抽完成（逐镜重出并已重拼本段）",
+        });
+        return;
+      }
+      if (out?.ok === false) {
+        await logEvent(jobId, {
+          type: "call_media", kind: "video", segment, tier, phase: "segment-reroll-fail",
+          error: String(out?.error || ""), note: "整段重抽失败（未回退整段出片）",
+        });
+        return;
+      }
+      // 没有镜头表（skipped）→ 按整段出片（runVideo）。
+      const { runVideo } = await import("./media.js");
+      const r = await runVideo({ jobId, segment, settings, tier });
+      await logEvent(jobId, {
+        type: "call_media", kind: "video", segment, tier, phase: r?.ok ? "segment-reroll-done" : "segment-reroll-fail",
+        error: String(r?.error || ""), note: r?.ok ? "整段重抽完成（无镜头表：按整段出片）" : "整段重抽失败（无镜头表：整段出片也失败）",
+      });
+    } catch (error) {
+      await logEvent(jobId, {
+        type: "call_media", kind: "video", segment, tier, phase: "segment-reroll-fail",
+        error: String(error?.message || error),
+      });
+    }
+  })();
+  return sendJson(res, 202, {
+    ok: true, started: true, segment, tier,
+    note: "已在后台整段重抽；其他段不动，完成后刷新产物集可见",
+  });
+}
+
+// —— 本段补充参考图（用户 2026-12-04 定）：把用户给的图追加进该段 refs.json（type:"file"）——
+//   只做结构写入：落 uploads/ + 追加一条引用；**不判断内容、不改提示词**。
+//   提示词里的 <Picture N> 由 agent 重写（下一轮 enrich/总控），界面会如实提示这一点。
+async function handleSegmentRef(req, res, jobId, segRaw) {
+  const segment = parseSegIndex(segRaw);
+  if (!isSegIndex(segment)) return sendJson(res, 400, { ok: false, error: "segment 必须是段号（如 12 / 12-1）" });
+  if (!(await dirExists(jobDir(jobId)))) return sendJson(res, 404, { ok: false, jobId, error: `没有这个任务：${jobId}` });
+  const contentType = String(req.headers["content-type"] || "");
+  if (!/multipart\/form-data/i.test(contentType)) {
+    return sendJson(res, 400, { ok: false, jobId, error: "只接受 multipart/form-data 上传（一个带 filename 的 file part）" });
+  }
+  const match = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(contentType);
+  const boundary = (match?.[1] || match?.[2] || "").trim();
+  if (!boundary) return sendJson(res, 400, { ok: false, jobId, error: "multipart 缺少 boundary" });
+  let buffer;
+  try { buffer = await readBody(req); } catch (error) { return sendJson(res, 413, { ok: false, jobId, error: String(error?.message || error) }); }
+  const parsed = parseMultipart(buffer, boundary);
+  if (parsed.error) return sendJson(res, 400, { ok: false, jobId, error: parsed.error });
+  const filePart = parsed.parts.find((p) => p.filename && p.body?.length);
+  if (!filePart) return sendJson(res, 400, { ok: false, jobId, error: "没有收到文件（file part 为空）" });
+  const fieldOf = (key) => {
+    const hit = parsed.parts.find((p) => !p.filename && p.name === key);
+    return hit ? hit.body.toString("utf8").trim() : "";
+  };
+
+  const uploadsDir = path.join(jobDir(jobId), "uploads");
+  await fs.mkdir(uploadsDir, { recursive: true });
+  const root = path.resolve(uploadsDir);
+  const savedName = await uniqueWriteName(uploadsDir, safeUploadName(filePart.filename));
+  const dest = path.resolve(uploadsDir, savedName);
+  if (!dest.startsWith(root + path.sep)) return sendJson(res, 400, { ok: false, jobId, error: "落点越界（拒绝写入）" });
+  await fs.writeFile(dest, filePart.body);
+
+  const relFile = `uploads/${savedName}`;
+  const entry = {
+    type: "file",
+    name: fieldOf("name") || path.parse(filePart.filename).name || "用户补充参考图",
+    file: relFile,
+    usage: fieldOf("usage") || "用户为本段补充的参考图（例如尾帧/构图锁定等辅助参考）",
+    source: "user",
+  };
+  // 段场景（refs.json 缺省时补上；读不到就留空，不编造）。
+  let scene = "";
+  const segRes = await readState(jobId, "segments.json").catch(() => ({ ok: false }));
+  const seg = (segRes.ok ? (segRes.data?.segments || []) : []).find((x) => Number(x?.index) === segment);
+  if (seg) scene = String(seg.scene || "");
+
+  const rel = `segments/${segment}/refs.json`;
+  const cur = await readState(jobId, rel).catch(() => ({ ok: false }));
+  const base = canonicalRefsPayload(segment, cur.ok
+    ? (Array.isArray(cur.data) ? { refs: cur.data } : (cur.data && typeof cur.data === "object" ? cur.data : {}))
+    : {});
+  if (!base.scene && scene) base.scene = scene;
+  base.refs = [...base.refs, entry];
+  await writeState(jobId, rel, base);
+  await logEvent(jobId, {
+    type: "segment-ref", segment, ok: true, file: relFile, name: entry.name, bytes: filePart.body.length,
+    note: "用户为本段补充参考图（已追加到 refs.json；提示词需由 agent 重写以引用它）",
+  }).catch(() => {});
+  return sendJson(res, 200, {
+    ok: true, jobId, segment, ref: entry, count: base.refs.length,
+    note: "已追加到本段 refs.json。提示词里的 <Picture N> 由 agent 重写后才会真正用上这张图；建议再点「重出本段」或让总控/助理安排重写提示词。",
+  });
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, `http://${req.headers.host || "127.0.0.1"}`);
@@ -1757,6 +1885,13 @@ const server = http.createServer(async (req, res) => {
       }
       if (parts.length === 8 && parts[3] === "segments" && parts[5] === "shots" && parts[7] === "prompt" && method === "PUT") {
         return await handleShotPrompt(req, res, parts[2], parts[4], parts[6]);
+      }
+      // 整段重抽 / 本段补充参考图（用户 2026-12-04）：只动这一段。
+      if (parts.length === 6 && parts[3] === "segments" && parts[5] === "reroll" && method === "POST") {
+        return await handleSegmentReroll(req, res, parts[2], parts[4]);
+      }
+      if (parts.length === 6 && parts[3] === "segments" && parts[5] === "refs" && method === "POST") {
+        return await handleSegmentRef(req, res, parts[2], parts[4]);
       }
       // 给**已有任务**从资产集补图（追加、按 assetId 去重；用户 2026-12-03）。
       if (parts.length === 4 && parts[3] === "library-assets" && method === "POST") {
@@ -1834,7 +1969,7 @@ const server = http.createServer(async (req, res) => {
       }
       return sendJson(res, 405, { ok: false, error: `setup 接口不支持 ${method} ${url.pathname}` });
     }
-    // —— 只读助理：GET 历史 / POST 提问（权限硬限制为只读；不挂任何工具）——
+    // —— 助理：GET 历史 / POST 提问（只读任务目录；唯一写入口 send_directive→总控）——
     if (parts[0] === "api" && parts[1] === "assistant") {
       if (parts[2] === "history" && parts.length === 3 && (method === "GET" || method === "HEAD")) {
         return sendJson(res, 200, await readAssistantHistory({ limit: Number(url.searchParams.get("limit") || 50) }));
@@ -1845,7 +1980,16 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 400, { ok: false, error: "请求体不是合法 JSON" });
         }
         try {
-          const out = await askAssistant({ text: String(body?.text || ""), jobId: String(body?.jobId || ""), settings: await loadSettings() });
+          const jobId = String(body?.jobId || "").trim();
+          const out = await askAssistant({
+            text: String(body?.text || ""),
+            jobId,
+            settings: await loadSettings(),
+            // 助理唯一的写入口：给本任务总控发人工指令（与用户手动发指令同一套受理逻辑）。
+            onDirective: jobId
+              ? async (directiveText) => (await deliverDirective(jobId, directiveText, "assistant")).body
+              : null,
+          });
           return sendJson(res, out.ok ? 200 : 400, out);
         } catch (error) {
           return sendJson(res, 500, { ok: false, error: String(error?.message || error) });

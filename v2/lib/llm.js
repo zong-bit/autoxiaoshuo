@@ -679,7 +679,11 @@ function parseAnthropic(payload) {
   return {
     text,
     reasoning,
-    usage: { prompt_tokens: Number(usage.input_tokens || 0), completion_tokens: Number(usage.output_tokens || 0) },
+    usage: {
+      prompt_tokens: Number(usage.input_tokens || 0),
+      completion_tokens: Number(usage.output_tokens || 0),
+      cached_tokens: Number(usage.cache_read_input_tokens || 0),
+    },
     finishReason: payload?.stop_reason || null,
     model: String(payload?.model || ""),
   };
@@ -692,7 +696,12 @@ function parseOpenAI(payload) {
   return {
     text: String(message.content || ""),
     reasoning: String(message.reasoning_content || ""),
-    usage: { prompt_tokens: Number(usage.prompt_tokens || 0), completion_tokens: Number(usage.completion_tokens || 0) },
+    usage: {
+      prompt_tokens: Number(usage.prompt_tokens || 0),
+      completion_tokens: Number(usage.completion_tokens || 0),
+      // 前缀缓存命中（OpenAI 兼容：prompt_tokens_details.cached_tokens；没有就如实 0）。
+      cached_tokens: Number(usage.prompt_tokens_details?.cached_tokens || 0),
+    },
     finishReason: choice.finish_reason || null,
     model: String(payload?.model || ""),
   };
@@ -719,7 +728,7 @@ function parseSse(text, anthropic, onStream) {
   let reasoning = "";
   let finishReason = null;
   let model = "";
-  const usage = { prompt_tokens: 0, completion_tokens: 0 };
+  const usage = { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0 };
   for (const block of String(text).split(/\n\n/)) {
     for (const line of block.split(/\r?\n/)) {
       if (!line.startsWith("data:")) continue;
@@ -735,6 +744,7 @@ function parseSse(text, anthropic, onStream) {
         if (payload.type === "message_start") {
           model = payload.message?.model || model;
           usage.prompt_tokens = Number(payload.message?.usage?.input_tokens || 0);
+          usage.cached_tokens = Number(payload.message?.usage?.cache_read_input_tokens || 0);
         } else if (payload.type === "content_block_delta") {
           const delta = payload.delta || {};
           if (delta.type === "thinking_delta" && delta.thinking) {
@@ -762,6 +772,7 @@ function parseSse(text, anthropic, onStream) {
         if (payload.usage) {
           usage.prompt_tokens = Number(payload.usage.prompt_tokens || 0);
           usage.completion_tokens = Number(payload.usage.completion_tokens || 0);
+          usage.cached_tokens = Number(payload.usage.prompt_tokens_details?.cached_tokens || 0);
         }
         if (payload.model) model = payload.model;
       }
@@ -782,7 +793,7 @@ export function createSseAccumulator(anthropic, onStream) {
   let reasoning = "";
   let finishReason = null;
   let model = "";
-  const usage = { prompt_tokens: 0, completion_tokens: 0 };
+  const usage = { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0 };
   let pending = "";
   let sawData = false; // 是否真的看到过 SSE 的 `data:` 行（判断"对端是否降级成普通 JSON"）
 
@@ -803,6 +814,7 @@ export function createSseAccumulator(anthropic, onStream) {
       if (payload.type === "message_start") {
         model = payload.message?.model || model;
         usage.prompt_tokens = Number(payload.message?.usage?.input_tokens || 0);
+        usage.cached_tokens = Number(payload.message?.usage?.cache_read_input_tokens || 0);
       } else if (payload.type === "content_block_delta") {
         const delta = payload.delta || {};
         if (delta.type === "thinking_delta" && delta.thinking) {
@@ -830,6 +842,7 @@ export function createSseAccumulator(anthropic, onStream) {
       if (payload.usage) {
         usage.prompt_tokens = Number(payload.usage.prompt_tokens || 0);
         usage.completion_tokens = Number(payload.usage.completion_tokens || 0);
+        usage.cached_tokens = Number(payload.usage.prompt_tokens_details?.cached_tokens || 0);
       }
       if (payload.model) model = payload.model;
     }

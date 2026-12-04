@@ -10,6 +10,7 @@ import '../handling_mapper.dart';
 import '../log_mapper.dart';
 import '../models.dart';
 import '../names.dart';
+import '../platform/pick_files.dart';
 import 'common.dart';
 import 'image_lightbox.dart';
 import 'job_actions.dart';
@@ -553,7 +554,64 @@ class _SegmentsViewState extends State<SegmentsView> {
         Text('该段没有引用任何参考图（refs.json 缺失或为空）', style: TextStyle(fontSize: 12, color: scheme.outline))
       else
         Wrap(spacing: 10, runSpacing: 10, children: seg.images.map((img) => _imageTile(context, job, img, scheme, withFile)).toList()),
+      const SizedBox(height: 8),
+      // 每段都能补一张自己的参考图（例如尾帧/构图锁定），只追加结构，不改提示词。
+      OutlinedButton.icon(
+        onPressed: () => _addSegmentRef(job, seg),
+        icon: const Icon(Icons.add_photo_alternate_outlined, size: 16),
+        label: const Text('添加本段参考图', style: TextStyle(fontSize: 11.5)),
+      ),
     ]);
+  }
+
+  // 给某段追加参考图：选一张本地图 → 上传（type:"file"）→ 追加进该段 refs.json。
+  // 如实提示：提示词里的 <Picture N> 由 agent 重写后才会真正用上这张图。
+  Future<void> _addSegmentRef(Job job, Segment seg) async {
+    final picks = await pickLocalFiles(multiple: false);
+    if (picks.isEmpty || !mounted) return;
+    final file = picks.first;
+    final nameCtrl = TextEditingController(text: '用户补充图');
+    final usageCtrl = TextEditingController(text: '尾帧/构图锁定等辅助参考');
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('第 ${seg.label} 段 · 添加参考图'),
+        content: SizedBox(
+          width: 480,
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            TextField(
+              controller: nameCtrl,
+              decoration: const InputDecoration(labelText: '名称（显示用）', border: OutlineInputBorder(), isDense: true),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: usageCtrl,
+              decoration: const InputDecoration(labelText: '用途（显示用）', border: OutlineInputBorder(), isDense: true),
+            ),
+            const SizedBox(height: 10),
+            Text('文件：${file.name}', style: TextStyle(fontSize: 12, color: Theme.of(ctx).colorScheme.outline)),
+            const SizedBox(height: 6),
+            Text('只追加到该段 refs.json；提示词里的 <Picture N> 需由 agent 重写后才会用上这张图。',
+                style: TextStyle(fontSize: 11.5, color: Theme.of(ctx).colorScheme.outline)),
+          ]),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('上传')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    try {
+      final res = await widget.api.uploadSegmentRef(job.id, seg.index, file,
+          name: nameCtrl.text.trim(), usage: usageCtrl.text.trim());
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text((res['note'] ?? '已追加本段参考图').toString())));
+      await widget.onChanged();
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('上传失败：${e.message}')));
+    }
   }
 
   void _openRefLightbox(Job job, List<RefImage> withFile, RefImage img) {
@@ -662,28 +720,73 @@ class _SegmentsViewState extends State<SegmentsView> {
   }
 
   // 单段下载＝**次要入口**（主入口是上方「打包下载」整任务包）：段条目里的小按钮，按档分开（哪档出过就下哪档）。
+  // 整段重抽（用户 2026-12-04）：只重出这一段（草稿/正片各一个入口），其他段不动。
   Widget _videoSection(BuildContext context, Job job, Segment seg, ColorScheme scheme) {
     final draft = effectiveTier(seg, 'draft');
     final finalT = effectiveTier(seg, 'final');
-    if (!draft.exists && !finalT.exists) {
-      return Container(
-        padding: const EdgeInsets.all(10),
-        decoration: BoxDecoration(color: scheme.surfaceContainerHighest, borderRadius: BorderRadius.circular(6)),
-        child: Row(children: [
-          Icon(Icons.videocam_off_outlined, size: 18, color: scheme.outline),
-          const SizedBox(width: 8),
-          Text('本段暂无成片（草稿档/正片档都未产出）', style: TextStyle(fontSize: 12, color: scheme.outline)),
-        ]),
-      );
-    }
+    final hasAny = draft.exists || finalT.exists;
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Text('成片（主入口＝上方「打包下载」整任务包；此处为单段下载）', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: scheme.outline)),
-      const SizedBox(height: 6),
-      Wrap(spacing: 8, runSpacing: 4, children: [
-        if (finalT.exists) _segDownloadButton(context, job, seg, 'final', '正片档'),
-        if (draft.exists) _segDownloadButton(context, job, seg, 'draft', '草稿档'),
+      if (!hasAny)
+        Container(
+          padding: const EdgeInsets.all(10),
+          decoration: BoxDecoration(color: scheme.surfaceContainerHighest, borderRadius: BorderRadius.circular(6)),
+          child: Row(children: [
+            Icon(Icons.videocam_off_outlined, size: 18, color: scheme.outline),
+            const SizedBox(width: 8),
+            Text('本段暂无成片（草稿档/正片档都未产出）', style: TextStyle(fontSize: 12, color: scheme.outline)),
+          ]),
+        )
+      else ...[
+        Text('成片（主入口＝上方「打包下载」整任务包；此处为单段下载）', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: scheme.outline)),
+        const SizedBox(height: 6),
+        Wrap(spacing: 8, runSpacing: 4, children: [
+          if (finalT.exists) _segDownloadButton(context, job, seg, 'final', '正片档'),
+          if (draft.exists) _segDownloadButton(context, job, seg, 'draft', '草稿档'),
+        ]),
+      ],
+      const SizedBox(height: 8),
+      Row(children: [
+        Text('整段重抽（只动这一段）：', style: TextStyle(fontSize: 11.5, color: scheme.outline)),
+        const SizedBox(width: 6),
+        OutlinedButton.icon(
+          onPressed: () => _rerollSegment(job, seg, 'draft'),
+          icon: const Icon(Icons.refresh, size: 15),
+          label: const Text('重出草稿档', style: TextStyle(fontSize: 11)),
+        ),
+        const SizedBox(width: 6),
+        OutlinedButton.icon(
+          onPressed: () => _rerollSegment(job, seg, 'final'),
+          icon: const Icon(Icons.refresh, size: 15),
+          label: const Text('重出正片档', style: TextStyle(fontSize: 11)),
+        ),
       ]),
     ]);
+  }
+
+  // 整段重抽：先确认（要烧 GPU），再 POST /segments/<n>/reroll（后台跑，立即返回）。
+  Future<void> _rerollSegment(Job job, Segment seg, String tier) async {
+    final label = tier == 'draft' ? '草稿档' : '正片档';
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('重出第 ${seg.label} 段 · $label'),
+        content: Text('只会重出这一段（其他段不动），完成后刷新产物集可见。确定开始吗？'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('开始重出')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    try {
+      final res = await widget.api.rerollSegment(job.id, seg.index, tier: tier);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text((res['note'] ?? '已在后台重出本段').toString())));
+      await widget.onChanged();
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('重出失败：${e.message}')));
+    }
   }
 
   Widget _segDownloadButton(BuildContext context, Job job, Segment seg, String tier, String label) {

@@ -1,6 +1,7 @@
-// 只读助理（用户 2026-12-03）：随时问「现在什么情况 / 这段为什么没过 / 这个产物是什么」。
-//   · 服务端权限**硬限制为只读**（不挂工具，见 lib/assistant.js）：这里只是聊天窗，不做任何写操作。
-//   · 问题带上当前选中的任务 id，助理据此读任务摘要；没有选中任务也能问总体情况。
+// 助理（用户 2026-12-03；2026-12-04 升级）：问「现在什么情况 / 这段为什么没过 / 这个产物是什么」。
+//   · 服务端权限：**只读任务目录 + 只能给总控发人工指令**（send_directive）；不能改产物/设置/跑工序。
+//   · 展示与一般 AI 工具一致：思考过程（可展开）、工具调用记录、统计（总 token / 缓存命中 / 轮次 /
+//     输出速度 / 上下文占用；上下文按字符近似，与后端同一口径）。
 //   · 历史独立存 data/_assistant/history.jsonl（与总控对话分开），打开时拉最近若干条。
 import 'package:flutter/material.dart';
 
@@ -46,7 +47,16 @@ class _AssistantDialogState extends State<AssistantDialog> {
           final q = (row['question'] ?? '').toString();
           final a = (row['answer'] ?? '').toString();
           if (q.isNotEmpty) _messages.add(_Msg(text: q, mine: true, at: (row['at'] ?? '').toString()));
-          if (a.isNotEmpty) _messages.add(_Msg(text: a, mine: false, at: (row['at'] ?? '').toString()));
+          if (a.isNotEmpty) {
+            _messages.add(_Msg(
+              text: a,
+              mine: false,
+              at: (row['at'] ?? '').toString(),
+              reasoning: (row['reasoning'] ?? '').toString(),
+              toolCalls: _asMaps(row['toolCalls']),
+              stats: _asMap(row['stats']),
+            ));
+          }
         }
         _loading = false;
       });
@@ -59,6 +69,12 @@ class _AssistantDialogState extends State<AssistantDialog> {
       });
     }
   }
+
+  static List<Map<String, dynamic>> _asMaps(dynamic raw) =>
+      ((raw as List?) ?? const []).map((e) => Map<String, dynamic>.from(e as Map)).toList();
+
+  static Map<String, dynamic> _asMap(dynamic raw) =>
+      raw is Map ? Map<String, dynamic>.from(raw) : <String, dynamic>{};
 
   void _jumpToBottom() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -78,10 +94,16 @@ class _AssistantDialogState extends State<AssistantDialog> {
     });
     _jumpToBottom();
     try {
-      final answer = await widget.api.askAssistant(text, jobId: widget.jobId ?? '');
+      final body = await widget.api.askAssistant(text, jobId: widget.jobId ?? '');
       if (!mounted) return;
       setState(() {
-        _messages.add(_Msg(text: answer.isEmpty ? '（助理没有返回内容）' : answer, mine: false));
+        _messages.add(_Msg(
+          text: (body['answer'] ?? '').toString().isEmpty ? '（助理没有返回内容）' : (body['answer'] ?? '').toString(),
+          mine: false,
+          reasoning: (body['reasoning'] ?? '').toString(),
+          toolCalls: _asMaps(body['toolCalls']),
+          stats: _asMap(body['stats']),
+        ));
         _sending = false;
       });
       _jumpToBottom();
@@ -99,8 +121,8 @@ class _AssistantDialogState extends State<AssistantDialog> {
     final scheme = Theme.of(context).colorScheme;
     return Dialog(
       child: SizedBox(
-        width: 760,
-        height: 620,
+        width: 860,
+        height: 700,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -109,13 +131,17 @@ class _AssistantDialogState extends State<AssistantDialog> {
               child: Row(children: [
                 const Icon(Icons.support_agent, size: 20),
                 const SizedBox(width: 8),
-                const Text('只读助理', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+                const Text('助理', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
                 const SizedBox(width: 8),
-                Text(
-                  widget.jobId == null || widget.jobId!.isEmpty ? '（未选中任务：只答总体情况）' : '任务：${widget.jobId}',
-                  style: TextStyle(fontSize: 12, color: scheme.outline),
+                Expanded(
+                  child: Text(
+                    widget.jobId == null || widget.jobId!.isEmpty
+                        ? '（未选中任务：只答总体情况；读文件/发指令需先选任务）'
+                        : '任务：${widget.jobId} · 只读任务目录，可给总控发指令',
+                    style: TextStyle(fontSize: 12, color: scheme.outline),
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
-                const Spacer(),
                 IconButton(
                   tooltip: '关闭',
                   icon: const Icon(Icons.close, size: 20),
@@ -129,33 +155,17 @@ class _AssistantDialogState extends State<AssistantDialog> {
                   : _messages.isEmpty
                       ? Center(
                           child: Text(
-                            '问点什么吧：例如「现在有几个任务在跑」「第 12 段为什么还没出片」',
-                            style: TextStyle(fontSize: 13, color: scheme.outline),
+                            '问点什么吧：例如「现在有几个任务在跑」「第 12 段为什么还没出片」\n'
+                            '要重做某段/改提示词，直接跟助理说，它会转达总控（send_directive）。',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(fontSize: 13, color: scheme.outline, height: 1.6),
                           ),
                         )
                       : ListView.builder(
                           controller: _scroll,
                           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
                           itemCount: _messages.length,
-                          itemBuilder: (_, i) {
-                            final m = _messages[i];
-                            return Align(
-                              alignment: m.mine ? Alignment.centerRight : Alignment.centerLeft,
-                              child: Container(
-                                margin: const EdgeInsets.symmetric(vertical: 4),
-                                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                                constraints: const BoxConstraints(maxWidth: 580),
-                                decoration: BoxDecoration(
-                                  color: m.mine ? scheme.primaryContainer : scheme.surfaceContainerHighest,
-                                  borderRadius: BorderRadius.circular(10),
-                                ),
-                                child: SelectableText(
-                                  m.text,
-                                  style: const TextStyle(fontSize: 13, height: 1.45),
-                                ),
-                              ),
-                            );
-                          },
+                          itemBuilder: (_, i) => _bubble(context, scheme, _messages[i]),
                         ),
             ),
             if (_sending) const LinearProgressIndicator(minHeight: 2),
@@ -174,7 +184,7 @@ class _AssistantDialogState extends State<AssistantDialog> {
                     maxLines: 4,
                     enabled: !_sending,
                     decoration: const InputDecoration(
-                      hintText: '只读：助理不会改任何东西；回车发送',
+                      hintText: '问情况 / 让助理把要求转达总控；回车发送',
                       isDense: true,
                       border: OutlineInputBorder(),
                     ),
@@ -194,11 +204,180 @@ class _AssistantDialogState extends State<AssistantDialog> {
       ),
     );
   }
+
+  Widget _bubble(BuildContext context, ColorScheme scheme, _Msg m) {
+    if (m.mine) {
+      return Align(
+        alignment: Alignment.centerRight,
+        child: Container(
+          margin: const EdgeInsets.symmetric(vertical: 4),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          constraints: const BoxConstraints(maxWidth: 620),
+          decoration: BoxDecoration(
+            color: scheme.primaryContainer,
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: SelectableText(m.text, style: const TextStyle(fontSize: 13, height: 1.45)),
+        ),
+      );
+    }
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: Container(
+        margin: const EdgeInsets.symmetric(vertical: 4),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        constraints: const BoxConstraints(maxWidth: 700),
+        decoration: BoxDecoration(
+          color: scheme.surfaceContainerHighest,
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          SelectableText(m.text, style: const TextStyle(fontSize: 13, height: 1.5)),
+          if (m.reasoning.trim().isNotEmpty) _reasoningBlock(context, scheme, m.reasoning),
+          if (m.toolCalls.isNotEmpty) _toolCallsBlock(scheme, m.toolCalls),
+          if (m.stats.isNotEmpty) _statsBlock(scheme, m.stats),
+        ]),
+      ),
+    );
+  }
+
+  // 思考过程：默认收起，点开看全文（只读）。
+  Widget _reasoningBlock(BuildContext context, ColorScheme scheme, String reasoning) {
+    return Theme(
+      data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+      child: ExpansionTile(
+        tilePadding: const EdgeInsets.symmetric(horizontal: 0),
+        childrenPadding: const EdgeInsets.only(bottom: 8),
+        dense: true,
+        leading: Icon(Icons.psychology_outlined, size: 16, color: scheme.outline),
+        title: Text('思考过程（${reasoning.length} 字）', style: TextStyle(fontSize: 12, color: scheme.outline)),
+        children: [
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: scheme.surface,
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: SelectableText(reasoning, style: TextStyle(fontSize: 12, height: 1.5, color: scheme.onSurfaceVariant)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // 工具调用：一行一个，带成功/失败与参数摘要。
+  Widget _toolCallsBlock(ColorScheme scheme, List<Map<String, dynamic>> calls) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text('工具调用（${calls.length} 次）', style: TextStyle(fontSize: 12, color: scheme.outline, fontWeight: FontWeight.w600)),
+        const SizedBox(height: 4),
+        for (final c in calls)
+          Padding(
+            padding: const EdgeInsets.only(top: 2),
+            child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Icon(
+                c['ok'] == true ? Icons.check_circle_outline : Icons.error_outline,
+                size: 14,
+                color: c['ok'] == true ? scheme.primary : scheme.error,
+              ),
+              const SizedBox(width: 5),
+              Expanded(
+                child: SelectableText(
+                  _toolCallText(c),
+                  style: TextStyle(fontSize: 11.5, color: c['ok'] == true ? scheme.onSurface : scheme.error, height: 1.4),
+                ),
+              ),
+            ]),
+          ),
+      ]),
+    );
+  }
+
+  String _toolCallText(Map<String, dynamic> c) {
+    final tool = (c['tool'] ?? '').toString();
+    final args = c['args'];
+    final err = (c['error'] ?? '').toString();
+    String argText = '';
+    if (args is Map && args.isNotEmpty) {
+      final parts = <String>[];
+      args.forEach((k, v) {
+        final s = v is String ? v : v.toString();
+        parts.add('$k=${s.length > 60 ? '${s.substring(0, 60)}…' : s}');
+      });
+      argText = parts.join(', ');
+    }
+    return argText.isEmpty ? '$tool${err.isEmpty ? '' : '（$err）'}' : '$tool($argText)${err.isEmpty ? '' : '（$err）'}';
+  }
+
+  // 统计：总 token / 缓存命中 / 对话轮次 / 输出速度 / 上下文占用（字符近似）。
+  Widget _statsBlock(ColorScheme scheme, Map<String, dynamic> s) {
+    final chips = <String>[];
+    final total = _num(s['totalTokens']);
+    final prompt = _num(s['promptTokens']);
+    final completion = _num(s['completionTokens']);
+    if (total > 0 || prompt > 0 || completion > 0) {
+      chips.add('总 token ${_fmtInt(total)}（输入 ${_fmtInt(prompt)} / 输出 ${_fmtInt(completion)}）');
+    }
+    final hit = _numDouble(s['cacheHitRate']);
+    chips.add('缓存命中 ${(hit * 100).toStringAsFixed(1)}%');
+    final turns = _num(s['turns']);
+    if (turns > 0) chips.add('对话轮次 ${_fmtInt(turns)}');
+    final speed = _numDouble(s['outputTokensPerSec']);
+    if (speed > 0) chips.add('输出 ${speed.toStringAsFixed(1)} tok/s');
+    final usage = _numDouble(s['contextUsage']);
+    final used = _num(s['contextUsedChars']);
+    final limit = _num(s['contextLimitChars']);
+    if (limit > 0) {
+      chips.add('上下文 ${(usage * 100).toStringAsFixed(1)}%（${_fmtInt(used)}/${_fmtInt(limit)} 字符）');
+    }
+    final rounds = _num(s['toolRounds']);
+    if (rounds > 0) chips.add('工具轮数 ${_fmtInt(rounds)}');
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Wrap(spacing: 6, runSpacing: 4, children: [
+        for (final text in chips)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+            decoration: BoxDecoration(
+              color: scheme.surface,
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Text(text, style: TextStyle(fontSize: 10.5, color: scheme.outline)),
+          ),
+      ]),
+    );
+  }
+
+  static int _num(dynamic v) => v is num ? v.toInt() : int.tryParse('$v') ?? 0;
+
+  static double _numDouble(dynamic v) => v is num ? v.toDouble() : double.tryParse('$v') ?? 0;
+
+  static String _fmtInt(int v) {
+    final s = v.toString();
+    final buf = StringBuffer();
+    for (var i = 0; i < s.length; i++) {
+      if (i > 0 && (s.length - i) % 3 == 0) buf.write(',');
+      buf.write(s[i]);
+    }
+    return buf.toString();
+  }
 }
 
 class _Msg {
-  _Msg({required this.text, required this.mine, this.at = ''});
+  _Msg({
+    required this.text,
+    required this.mine,
+    this.at = '',
+    this.reasoning = '',
+    this.toolCalls = const [],
+    this.stats = const {},
+  });
   final String text;
   final bool mine;
   final String at;
+  final String reasoning;
+  final List<Map<String, dynamic>> toolCalls;
+  final Map<String, dynamic> stats;
 }

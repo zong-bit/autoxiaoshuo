@@ -446,6 +446,30 @@ class Api {
   Future<Map<String, dynamic>> updateShotPrompt(String jobId, num segment, int shot, String text) async =>
       _putJson(_uri(['api', 'jobs', jobId, 'segments', '$segment', 'shots', '$shot', 'prompt']), {'text': text});
 
+  // 整段重抽（用户 2026-12-04）：某段重出草稿/正片，其他段不动。
+  Future<Map<String, dynamic>> rerollSegment(String jobId, num segment, {String tier = 'final'}) async =>
+      _postJson(_uri(['api', 'jobs', jobId, 'segments', '$segment', 'reroll']), {'tier': tier});
+
+  // 本段补充参考图（multipart）：追加进该段 refs.json（type:"file"，source:"user"）。
+  // 只做结构写入；提示词里的 <Picture N> 需 agent 重写后才会用上这张图。
+  Future<Map<String, dynamic>> uploadSegmentRef(
+    String jobId,
+    num segment,
+    LocalPick file, {
+    String name = '',
+    String usage = '',
+  }) async {
+    final req = http.MultipartRequest('POST', _uri(['api', 'jobs', jobId, 'segments', '$segment', 'refs']));
+    if (name.isNotEmpty) req.fields['name'] = name;
+    if (usage.isNotEmpty) req.fields['usage'] = usage;
+    if (file.bytes != null) {
+      req.files.add(http.MultipartFile.fromBytes('file', file.bytes!, filename: file.name));
+    } else if (file.path.isNotEmpty) {
+      req.files.add(await http.MultipartFile.fromPath('file', file.path, filename: file.name));
+    }
+    return _sendMultipart(req, '上传本段参考图失败');
+  }
+
   // 某任务的纯文本产物（story.txt / segments/<n>/prompt.h3.txt）：走 /media 读原文。
   Future<String> textFile(String jobId, String rel) async =>
       _getText(_uriRel(['media', jobId], rel));
@@ -735,7 +759,9 @@ class Api {
 
   // —— 只读助理（对话）：服务端权限硬限制为只读（不挂工具），这里只发问题、收回答 ——
   // 回答由 LLM 生成，可能比普通接口慢：单独放宽到 5 分钟（普通写接口是 60 秒）。
-  Future<String> askAssistant(String text, {String jobId = ''}) async {
+  // 助理提问：回 { ok, answer, reasoning, toolCalls, stats }。
+  // reasoning＝模型思考过程；toolCalls＝本轮工具调用记录；stats＝token/缓存/轮数/速度/上下文。
+  Future<Map<String, dynamic>> askAssistant(String text, {String jobId = ''}) async {
     final uri = _uri(['api', 'assistant', 'ask']);
     http.Response res;
     try {
@@ -745,8 +771,7 @@ class Api {
     } catch (e) {
       throw ApiException('无法连接服务端 $base：$e');
     }
-    final body = _decode(res);
-    return (body['answer'] ?? '').toString();
+    return _decode(res);
   }
 
   // GET /api/assistant/history?limit=50 → 历史对话（独立于总控的 conversation.jsonl）。
