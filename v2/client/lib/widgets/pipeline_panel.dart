@@ -148,6 +148,9 @@ class _PipelinePanelState extends State<PipelinePanel> with TickerProviderStateM
             _loadingRow(scheme)
           else ...[
             _flow(scheme, status, compact, live),
+            // **兜底：正在跑、但没归到任何一行的 agent 也要显示**（用户 2026-12-05 实障：
+            //   总控在解码、面板只写"1 路调用中"却没有行——旧分组里根本没有 conductor）。
+            if (live != null) _orphanLane(scheme, status, live, compact),
             // 卡住的环节紧跟在流水线下面：先看"卡在哪"，再看段循环（用户 2026-11-17）。
             if (status.blocked.isNotEmpty) _blockedBlock(scheme, status, compact),
             // 3D 建模队列（串行）：正在建谁 / 还排着谁 / 谁缺参考图（用户 2026-11-18）。
@@ -370,6 +373,58 @@ class _PipelinePanelState extends State<PipelinePanel> with TickerProviderStateM
     );
   }
 
+  // 正在跑、但归不到任何一行的 agent（如旧分组里的「总控」）：单独一块列出来，
+  //   保证“几路在跑”和“看见几路”永远对得上。
+  Widget _orphanLane(ColorScheme scheme, PipelineStatus status, LiveSnapshot live, bool compact) {
+    final rows = <LiveAgent>[];
+    final seen = <String>{};
+    for (final a in live.agents) {
+      if (!a.running) continue;
+      if (_ownerRowId(status, a.id).isNotEmpty) continue;
+      if (!seen.add(a.key)) continue;
+      rows.add(a);
+    }
+    if (rows.isEmpty) return const SizedBox.shrink();
+    return Padding(
+      padding: EdgeInsets.only(top: compact ? 6 : 8, bottom: compact ? 4 : 6),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [
+        Row(children: [
+          Container(width: 5.5, height: 5.5, decoration: const BoxDecoration(color: _kRunning, shape: BoxShape.circle)),
+          const SizedBox(width: 5),
+          Text('未归组的实时调用', style: TextStyle(fontSize: compact ? 9.5 : 10, fontWeight: FontWeight.w700, color: _kRunning)),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text('这些 agent 正在跑，但流水线分组里还没有对应行',
+                maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: compact ? 8.5 : 9, color: scheme.outline)),
+          ),
+          Text('${rows.length} 路', style: const TextStyle(fontFamily: 'monospace', fontSize: 8.5, color: _kRunning)),
+        ]),
+        for (var i = 0; i < rows.length; i += 1)
+          Padding(
+            padding: EdgeInsets.only(top: i == 0 ? 5 : 3),
+            child: _LiveRow(
+              key: ValueKey('orphan:${rows[i].key}'),
+              title: _orphanTitle(rows[i]),
+              segment: null,
+              phase: '',
+              live: rows[i],
+              compact: compact,
+              pulse: _pulse,
+            ),
+          ),
+      ]),
+    );
+  }
+
+  String _orphanTitle(LiveAgent a) {
+    final name = agentName(a.id).trim();
+    final base = name.isEmpty ? a.id : name;
+    final key = a.key;
+    if (key.isEmpty || key == a.id) return base;
+    final suffix = key.startsWith('${a.id}:') ? key.substring(a.id.length + 1) : key;
+    return suffix.trim().isEmpty ? base : '$base · ${suffix.trim()}';
+  }
+
   // 轨道：一条竖线 + 一个带序号的阶段节点。首尾各截掉半段，读起来是"起点 → 终点"；
   //   本阶段在动时，线上叠一段往下流的高光（返工红色、流得更快）。
   Widget _rail(ColorScheme scheme, PipelineGroup g, {required int index, required bool first, required bool last, required bool compact}) {
@@ -581,7 +636,8 @@ class _PipelinePanelState extends State<PipelinePanel> with TickerProviderStateM
   //   同一 agent 多路并发时（id 里带 `:scene:N:…` 或 key 带场景/段后缀）把场景也带上，否则几行看起来一模一样。
   String _liveCardTitle(PipelineAgent row, LiveAgent live) {
     final name = agentName(live.id).trim();
-    final base = (name.isEmpty || name == row.label) ? row.label : '${row.label} · $name';
+    // 跑的就是这一行本身（如「总控」）→ 不再拼成「总控 · 总控（导演）」。
+    final base = (live.id == row.id || name.isEmpty || name == row.label) ? row.label : '${row.label} · $name';
     // 分镜/走位这类 id：`previs:shots:scene:2:mwj…` → 带上「第 2 场」，几路并发才分得清。
     final sceneHit = RegExp(r':scene:([^:]+)').firstMatch(live.id);
     if (sceneHit != null) return '$base · 第 ${sceneHit.group(1)} 场';

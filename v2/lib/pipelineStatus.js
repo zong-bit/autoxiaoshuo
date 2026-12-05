@@ -21,8 +21,11 @@ import { materialStatus, collectMaterialStatus } from "./materialStatus.js";
 // llmIds：这一行背后**真正会调 LLM 的 agent id**（思考开关按它们逐个判；一个行里可能有的开、有的关）。
 const GROUPS = [
   {
-    id: "upstream", label: "上游", note: "剧本与三张表",
+    id: "upstream", label: "上游", note: "总控 → 剧本与三张表",
     agents: [
+      // **总控自己也是一路 LLM**（用户 2026-12-05 实障：总控在解码，面板只显示"1 路调用中"却没有行）。
+      //   以前 conductor 的事件被 ownerOf 丢掉，实时行也归不到任何行；这里给它一行，live/正文/阶段都能显示。
+      { id: "conductor", label: "总控", match: ["conductor"], llmIds: ["conductor"] },
       { id: "script", label: "剧本", match: ["script"], llmIds: ["script", "script:strategy", "script:skeleton", "script:events", "script:insert"] },
       { id: "roles", label: "角色", match: ["roles"], llmIds: ["roles:content", "roles:struct"] },
       { id: "scenes", label: "场景", match: ["scenes"], llmIds: ["scenes:content", "scenes:struct"] },
