@@ -430,6 +430,10 @@ function buildToolResultText(results, round) {
 // —— 唯一入口 ——
 export async function askAgent(jobId, agent, {
   newFacts = [],
+  // **只发本轮、不落盘的事实**（2026-12-05）：助理每轮都会带一份"任务最新摘要"，
+  //   如果当普通 newFacts 落进会话，几轮以后历史里全是一份份旧摘要（实测 153KB/几轮），上下文暴涨。
+  //   这类"每轮都会刷新的现状"只进当轮 messages，不写进会话；问答本身照常累积。
+  ephemeralFacts = [],
   system = "",
   settings = null,
   signal = null,
@@ -723,7 +727,11 @@ export async function askAgent(jobId, agent, {
   // 会话落盘用的名字：默认＝agent id；并行多对象时由调用方给唯一 key。
   const sid = String(sessionKey || id).trim();
 
-  const factItems = normalizeFactItems(newFacts);
+  // 本轮事实＝会落盘的 newFacts + 只发本轮的 ephemeralFacts；后者用文本集合标记，落盘时跳过。
+  const persistentFacts = normalizeFactItems(newFacts);
+  const ephemeralItems = normalizeFactItems(ephemeralFacts);
+  const ephemeralTexts = new Set(ephemeralItems.map((item) => String(item.text)));
+  const factItems = [...persistentFacts, ...ephemeralItems];
   const read = await readSession(jobId, sid);
   const entries = read.entries;
   const badLines = read.badLines;
@@ -891,8 +899,10 @@ export async function askAgent(jobId, agent, {
 
   // 新增事实先落盘（user）——落的是**本轮实际发给 agent 的文本**（被降级的已换成「摘要+路径」，可 read_file 取全文）；
   // 失败也如实记，不静默。
-  const addedChars = keptFacts.reduce((sum, item) => sum + item.text.length, 0);
-  for (const item of keptFacts) {
+  // 只把**会落盘**的事实写进会话；ephemeralFacts 只参与本轮上下文。
+  const keptPersistent = keptFacts.filter((item) => !ephemeralTexts.has(String(item.text)));
+  const addedChars = keptPersistent.reduce((sum, item) => sum + item.text.length, 0);
+  for (const item of keptPersistent) {
     const wrote = await appendSession(jobId, sid, { role: "user", text: item.text });
     if (!wrote.ok) writeError = wrote.error;
     else entries.push(wrote.entry);
@@ -1244,9 +1254,9 @@ export async function askAgent(jobId, agent, {
     // 2026-10-08 事故里 5 次长输出都少了最后一个根 `}`，事后完全无法分辨"模型自己收尾"还是"被服务端切开"
     // （只因为这一项没落日志）；同批 completion_tokens 只有 5–7k、离 32k 上限很远。
     finishReason: String(data?.finishReason || ""),
-    entries: entries.length + keptFacts.length + (data ? 1 : 0),
+    entries: entries.length + keptPersistent.length + (data ? 1 : 0),
     chars: sessionChars(entries) + addedChars + replyChars,
-    addedFacts: keptFacts.length,
+    addedFacts: keptPersistent.length,
     addedChars,
     replyChars,
     reasoningChars: data?.reasoning?.length || 0,
@@ -1295,7 +1305,7 @@ export async function askAgent(jobId, agent, {
     error,
     session: {
       entries: turn.entries,
-      addedFacts: keptFacts.length,
+      addedFacts: keptPersistent.length,
       addedChars,
       summarized,
       summaryCovered,

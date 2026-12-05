@@ -21,7 +21,9 @@ export function sendJson(res, status, body) {
   const text = `${JSON.stringify(body, null, 2)}\n`;
   const raw = Buffer.from(text, "utf8");
   const accept = String(res?.req?.headers?.["accept-encoding"] || "");
-  const headers = { "Content-Type": "application/json; charset=utf-8" };
+  // **接口响应一律不缓存**（用户 2026-12-05 实障：网页端轮询助理进度，
+  //   浏览器把第一次的"空进度"缓存住，之后每 350ms 都拿同一份空响应 → 永远看不到流式输出）。
+  const headers = { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" };
   if (raw.length >= 1024 && /\bgzip\b/i.test(accept)) {
     const gz = zlib.gzipSync(raw);
     headers["Content-Encoding"] = "gzip";

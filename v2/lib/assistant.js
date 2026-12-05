@@ -194,13 +194,16 @@ export async function askAssistant({ text = "", jobId = "", settings = null, onD
     ttftMs = Math.max(1, Date.now() - startedAt);
   };
   const out = await askAgent(ASSISTANT_JOB, ASSISTANT_ID, {
-    newFacts: [...facts, `【用户问题】\n${question}`],
+    // 任务现状**只发本轮、不落盘**：每轮都会刷新（任务在跑，摘要一直变），落盘会几轮就把上下文撑爆。
+    ephemeralFacts: facts,
+    newFacts: [`【用户问题】\n${question}`],
     system,
     settings: s,
     // 客户端断开（关掉对话窗）→ 立刻停这一轮，不在后台空烧 token。
     signal,
     // 换会话键：system 只在会话首条写一次；改口径（说人话/工具协议）必须换键才会重新写入。
-    sessionKey: "assistant-v3",
+    // v4：旧的 v3 会话里堆了每轮 12k 的"任务现状"（已修成只发本轮），换新会话清掉历史包袱。
+    sessionKey: "assistant-v4",
     // 流式优先：不少推理模型只在流式响应里给 reasoning（思考过程）；对端不支持 SSE 会自动回退非流式。
     stream: true,
     // 增量为正文/思考；既用来记 TTFT，也转发给客户端的进度通道。

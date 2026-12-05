@@ -767,7 +767,11 @@ class Api {
   }
 
   Future<Map<String, dynamic>> assistantProgress(String id) async =>
-      _get(_uri(['api', 'assistant', 'progress'], query: {'id': id}));
+      // 带时间戳破缓存：进度是"同一个 URL 不断变化"的响应，被浏览器缓存住就永远看不到增量。
+      _get(_uri(['api', 'assistant', 'progress'], query: {
+        'id': id,
+        '_': '${DateTime.now().millisecondsSinceEpoch}',
+      }));
 
   // 助理提问：回 { ok, answer, reasoning, toolCalls, stats }。
   // reasoning＝模型思考过程；toolCalls＝本轮工具调用记录；stats＝token/缓存/轮数/速度/上下文。
